@@ -533,6 +533,116 @@ restarted sprite full names."
     (when-let* ((s (sprite--registry-get full-name)))
       (setf (sprite-last-contact s) (current-time)))))
 
+(defun sprite--decommissioned-list (&optional parent)
+  "Return sorted list of decommissioned sprite full names on disk.
+When PARENT is non-nil, restrict results to sprites under PARENT."
+  (thread-last (sprite--discover-state-dirs)
+    (seq-filter (lambda (full)
+                  (and (sprite--decommissioned-p full)
+                       (or (null parent)
+                           (equal parent (car (sprite--parse-full-name full)))))))
+    (seq-sort #'string<)))
+
+(defun sprite--resolve-decommissioned-name (name)
+  "Resolve NAME to a decommissioned sprite full name.
+NAME may be a full name or a unique-name; signals `user-error' if not found."
+  (cond
+   ((and (sprite--full-name-p name) (sprite--decommissioned-p name))
+    name)
+   (t
+    (let* ((self (sprite-instance-name))
+           (all (sprite--decommissioned-list))
+           (match (or (seq-find (lambda (full)
+                                  (let ((parts (sprite--parse-full-name full)))
+                                    (and (equal self (car parts))
+                                         (equal name (caddr parts)))))
+                                all)
+                      (seq-find (lambda (full)
+                                  (equal name (caddr (sprite--parse-full-name full))))
+                                all))))
+      (or match
+          (user-error "No decommissioned sprite found with name: %s" name))))))
+
+(defun sprite--read-decommissioned-name (prompt)
+  "Read a decommissioned sprite full name using PROMPT."
+  (let ((decomm (sprite--decommissioned-list)))
+    (unless decomm
+      (user-error "No decommissioned sprites found"))
+    (sprite--annotated-or-plain-read
+     prompt
+     (seq-map (lambda (full) (cons full "decommissioned")) decomm))))
+
+;;;###autoload
+(defun sprite-reset (name)
+  "Reset decommissioned sprite NAME so it can be started again.
+Removes its DECOMMISSIONED marker file and clears stale runtime fields
+from the registry.  Returns the resolved full sprite name."
+  (interactive (list (sprite--read-decommissioned-name "Reset decommissioned sprite: ")))
+  (let* ((full-name (sprite--resolve-decommissioned-name name))
+         (marker (file-name-concat (sprite-state-directory :full-name full-name)
+                                   "DECOMMISSIONED")))
+    (when (equal full-name (sprite-instance-name))
+      (user-error "Cannot reset current sprite instance: %s" full-name))
+    (when (file-exists-p marker)
+      (delete-file marker))
+    (when-let* ((s (sprite--registry-get full-name)))
+      (setf (sprite-pid s) nil
+            (sprite-running-status s) nil
+            (sprite-start-time s) nil
+            (sprite-last-contact s) nil))
+    full-name))
+
+;;;###autoload
+(defun sprite-wipe (name)
+  "Wipe decommissioned sprite NAME: delete state dir and registry entry.
+Signals `user-error' if NAME is not decommissioned, is the current
+instance, or is still running.  Returns the wiped full sprite name."
+  (interactive (list (sprite--read-decommissioned-name "Wipe decommissioned sprite: ")))
+  (let* ((full-name (sprite--resolve-decommissioned-name name))
+         (dir (sprite-state-directory :full-name full-name)))
+    (when (equal full-name (sprite-instance-name))
+      (user-error "Cannot wipe current sprite instance: %s" full-name))
+    (when (sprite--running-p full-name)
+      (user-error "Cannot wipe running sprite: %s" full-name))
+    (when (and dir (file-directory-p dir)
+               (not (file-symlink-p (directory-file-name dir))))
+      (delete-directory dir t))
+    (sprite--registry-remove full-name)
+    (when-let* ((buf (get-buffer (sprite--log-buffer-name full-name))))
+      (let ((proc (get-buffer-process buf)))
+        (when (or (null proc) (not (process-live-p proc)))
+          (kill-buffer buf))))
+    full-name))
+
+;;;###autoload
+(defun sprite-wipe-decommissioned (&optional all-parents)
+  "Wipe all decommissioned sprites for the current instance.
+With prefix argument ALL-PARENTS, wipe decommissioned sprites across all
+parents.  Skips any sprite that is still running.  Returns the list of
+wiped full sprite names."
+  (interactive "P")
+  (let* ((parent (unless all-parents (sprite-instance-name)))
+         (targets (sprite--decommissioned-list parent)))
+    (cond
+     ((null targets)
+      (when (called-interactively-p 'interactive)
+        (message "No decommissioned sprites to wipe"))
+      nil)
+     ((and (called-interactively-p 'interactive)
+           (not (yes-or-no-p (format "Wipe %d decommissioned sprite(s)? "
+                                     (length targets)))))
+      nil)
+     (t
+      (let ((wiped (delq nil
+                         (seq-map (lambda (full)
+                                    (condition-case nil
+                                        (sprite-wipe full)
+                                      (error nil)))
+                                  targets))))
+        (when (called-interactively-p 'interactive)
+          (message "Wiped %d decommissioned sprite(s)" (length wiped)))
+        wiped)))))
+
 (defun sprite--direct-target (full-name)
   "Return the sprite-direct TARGET string for FULL-NAME.
 When the sprite runs with `server-use-tcp', reads its TCP server file
@@ -775,7 +885,10 @@ Returns the list of newly created `sprite' structs."
   "R" #'sprite-restart-all
   "l" #'sprite-list
   "o" #'sprite-open-frame
-  "n" #'sprite-get-or-create-next)
+  "n" #'sprite-get-or-create-next
+  "u" #'sprite-reset
+  "w" #'sprite-wipe
+  "W" #'sprite-wipe-decommissioned)
 
 (defcustom sprite-mode-map-prefix nil
   "Cons storing `sprite-mode-command-map' is bound as a nested prefix keymap.

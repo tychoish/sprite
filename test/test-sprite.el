@@ -1326,8 +1326,105 @@ and `sprite-communication-fallback' is non-nil."
   "Both `sprite-mode-command-map' and `sprite-list-mode-map' bind R and S."
   (should (eq #'sprite-restart-all (keymap-lookup sprite-mode-command-map "R")))
   (should (eq #'sprite-start-sprites (keymap-lookup sprite-mode-command-map "S")))
+  (should (eq #'sprite-reset (keymap-lookup sprite-mode-command-map "u")))
+  (should (eq #'sprite-wipe (keymap-lookup sprite-mode-command-map "w")))
+  (should (eq #'sprite-wipe-decommissioned (keymap-lookup sprite-mode-command-map "W")))
   (should (eq #'sprite-list-restart-all (keymap-lookup sprite-list-mode-map "R")))
-  (should (eq #'sprite-list-start-sprites (keymap-lookup sprite-list-mode-map "S"))))
+  (should (eq #'sprite-list-start-sprites (keymap-lookup sprite-list-mode-map "S")))
+)
+
+;;;; Decommissioned sprite reset and wipe
+
+(ert-deftest sprite/decommissioned-list-filters-by-parent ()
+  "Return sorted decommissioned sprite names, optionally filtered by parent."
+  (sprite-test/with-temp-state-dir
+    (let ((d1 (file-name-concat (sprite-state-directory) "work.1.b"))
+          (d2 (file-name-concat (sprite-state-directory) "work.0.a"))
+          (d3 (file-name-concat (sprite-state-directory) "other.0.c"))
+          (d4 (file-name-concat (sprite-state-directory) "work.2.live")))
+      (dolist (d (list d1 d2 d3 d4))
+        (make-directory d))
+      (dolist (d (list d1 d2 d3))
+        (write-region "" nil (file-name-concat d "DECOMMISSIONED")))
+      (should (equal (sprite--decommissioned-list)
+                     '("other.0.c" "work.0.a" "work.1.b")))
+      (should (equal (sprite--decommissioned-list "work")
+                     '("work.0.a" "work.1.b"))))))
+
+(ert-deftest sprite/reset-removes-marker-and-clears-runtime-fields ()
+  "`sprite-reset' deletes the DECOMMISSIONED marker and allows reuse."
+  (sprite-test/with-temp-state-dir
+    (sprite-test/with-registry
+      (let* ((full "work.0.render")
+             (s (sprite--make :name full :idx 0 :parent "work" :unique-name "render"
+                              :pid 12345 :running-status 'dead)))
+        (sprite--registry-put s)
+        (sprite--ensure-state-dir full)
+        (should (sprite--write-decommissioned-file full))
+        (should (sprite--decommissioned-p full))
+        (should (equal (sprite-reset "render") full))
+        (should-not (sprite--decommissioned-p full))
+        (should (file-directory-p (sprite-state-directory :full-name full)))
+        (should-not (sprite-pid s))
+        (should-not (sprite-running-status s))
+        (cl-letf (((symbol-function 'sprite-stop) #'ignore)
+                  ((symbol-function 'sprite--spawn) (lambda (name) (sprite--registry-get name))))
+          (sprite-restart "render")
+          (should (sprite-start-time s)))
+        (should-error (sprite-reset "render") :type 'user-error)))))
+
+(ert-deftest sprite/wipe-deletes-dir-registry-and-dead-log-buffer ()
+  "`sprite-wipe' deletes state directory, registry entry, and log buffer."
+  (sprite-test/with-temp-state-dir
+    (sprite-test/with-registry
+      (let* ((full "work.0.gone")
+             (dir (sprite-state-directory :full-name full))
+             (log-buf (get-buffer-create (sprite--log-buffer-name full))))
+        (unwind-protect
+            (progn
+              (sprite--registry-put (sprite--make :name full :idx 0 :parent "work"
+                                                  :unique-name "gone" :state-dir dir))
+              (sprite--ensure-state-dir full)
+              (write-region "stale" nil (file-name-concat dir "extra.txt"))
+              (should (sprite--write-decommissioned-file full))
+              (cl-letf (((symbol-function 'sprite--running-p) (lambda (_) nil)))
+                (should (equal (sprite-wipe full) full)))
+              (should-not (file-exists-p dir))
+              (should-not (sprite--registry-get full))
+              (should-not (buffer-live-p log-buf)))
+          (when (buffer-live-p log-buf)
+            (kill-buffer log-buf)))))))
+
+(ert-deftest sprite/wipe-refuses-running-or-live-sprite ()
+  "`sprite-wipe' refuses non-decommissioned or still-running sprites."
+  (sprite-test/with-temp-state-dir
+    (sprite-test/with-registry
+      (let ((live "work.0.live")
+            (running-decomm "work.1.running"))
+        (sprite--ensure-state-dir live)
+        (should-error (sprite-wipe live) :type 'user-error)
+        (sprite--ensure-state-dir running-decomm)
+        (sprite--write-decommissioned-file running-decomm)
+        (cl-letf (((symbol-function 'sprite--running-p) (lambda (_) t)))
+          (should-error (sprite-wipe running-decomm) :type 'user-error))))))
+
+(ert-deftest sprite/wipe-decommissioned-scopes-by-parent-and-all-parents ()
+  "`sprite-wipe-decommissioned' wipes current parent by default, all with arg."
+  (sprite-test/with-temp-state-dir
+    (sprite-test/with-registry
+      (dolist (full '("work.0.a" "work.1.b" "other.0.c" "work.2.live"))
+        (sprite--ensure-state-dir full))
+      (dolist (full '("work.0.a" "work.1.b" "other.0.c"))
+        (sprite--write-decommissioned-file full))
+      (cl-letf (((symbol-function 'sprite-instance-name) (lambda () "work"))
+                ((symbol-function 'sprite--running-p) (lambda (_) nil)))
+        (should (equal (sprite-wipe-decommissioned) '("work.0.a" "work.1.b")))
+        (should-not (file-exists-p (sprite-state-directory :full-name "work.0.a")))
+        (should-not (file-exists-p (sprite-state-directory :full-name "work.1.b")))
+        (should (file-exists-p (sprite-state-directory :full-name "other.0.c")))
+        (should (file-exists-p (sprite-state-directory :full-name "work.2.live")))
+        (should (equal (sprite-wipe-decommissioned t) '("other.0.c")))
+        (should-not (file-exists-p (sprite-state-directory :full-name "other.0.c")))))))
 
 (provide 'test-sprite)
 ;;; test-sprite.el ends here
