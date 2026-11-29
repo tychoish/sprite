@@ -49,26 +49,36 @@
   "Return t if sprite S belongs to the current parent instance."
   (equal (sprite-parent s) (sprite-instance-name)))
 
+(defvar-local sprite-list--show-decommissioned nil
+  "When non-nil, include decommissioned sprites in the overview buffer.")
+
 (defun sprite-list--build-list-entry (s)
   "Build a `tabulated-list' entry for sprite struct S."
   (let* ((provisional (sprite--provisional-p s))
          (name (sprite-name s))
+         (decommissioned (and (not provisional) (sprite--decommissioned-p name)))
          (uptime (when (sprite-start-time s)
                    (float-time (time-since (sprite-start-time s)))))
          (last-seen (when (sprite-last-contact s)
                       (float-time (time-since (sprite-last-contact s)))))
-         (buffers (if provisional "—" (or (sprite-list--query-buffer-count name) "?")))
-         (spawned-by (or (sprite-spawned-by s) "")))
+         (buffers (if (or provisional decommissioned)
+                      "—"
+                    (or (sprite-list--query-buffer-count name) "?")))
+         (spawned-by (or (sprite-spawned-by s) ""))
+         (status-col (cond
+                      (provisional (format "(pending %s)" (sprite-startup s)))
+                      (decommissioned (propertize "(decommissioned)" 'face 'shadow))
+                      (t (sprite--format-uptime uptime)))))
     (list s
           (vector
            (if (sprite-idx s) (number-to-string (sprite-idx s)) "?")
            (cond ((eq (sprite-startup s) 'sync) "S")
                  ((eq (sprite-startup s) 'idle) "I")
                  (t " "))
-           (if provisional (sprite-unique-name s) name)
            (if provisional
-               (format "(pending %s)" (sprite-startup s))
-             (sprite--format-uptime uptime))
+               (sprite-unique-name s)
+             (if decommissioned (propertize name 'face 'shadow) name))
+           status-col
            (if (stringp buffers) buffers
              (number-to-string buffers))
            (sprite--format-uptime last-seen)
@@ -102,6 +112,10 @@
     (define-key map (kbd "c") #'sprite-list-create)
     (define-key map (kbd "S") #'sprite-list-start-sprites)
     (define-key map (kbd "d") #'sprite-list-decommission)
+    (define-key map (kbd "l d") #'sprite-list-toggle-decommissioned)
+    (define-key map (kbd "u") #'sprite-list-reset)
+    (define-key map (kbd "w") #'sprite-list-wipe)
+    (define-key map (kbd "l w") #'sprite-list-wipe-decommissioned)
     (define-key map (kbd "r") #'sprite-list-restart)
     (define-key map (kbd "R") #'sprite-list-restart-all)
     (define-key map (kbd "s") #'sprite-list-stop)
@@ -124,7 +138,7 @@
          '("#"          4  t)
          '("Def"        4  nil)
          '("Name"      30  t)
-         '("Uptime"    10  nil)
+         '("Uptime"    16  nil)
          '("Buffers"    7  nil)
          '("Last Seen" 12  nil)
          '("Spawned By" 20 nil)))
@@ -140,7 +154,8 @@
               (thread-last (sprite--registry-all)
                 (seq-filter (lambda (s)
                               (and (sprite-list--for-current-parent-p s)
-                                   (sprite--live-p s))))
+                                   (or sprite-list--show-decommissioned
+                                       (sprite--live-p s)))))
                 (seq-map #'sprite-list--build-list-entry))))
   (tabulated-list-print t))
 
@@ -249,6 +264,39 @@ Signals an error if point is on the parent-instance row."
     (sprite-decommission name)
     (sprite-list-refresh)))
 
+(defun sprite-list-toggle-decommissioned ()
+  "Toggle display of decommissioned sprites in the overview buffer."
+  (interactive)
+  (setq sprite-list--show-decommissioned (not sprite-list--show-decommissioned))
+  (sprite-list-refresh)
+  (message "Decommissioned sprites: %s"
+           (if sprite-list--show-decommissioned "shown" "hidden")))
+
+(defun sprite-list-reset ()
+  "Reset the decommissioned sprite at point, or prompt for one."
+  (interactive)
+  (let ((s (sprite-list--entry-at-point)))
+    (if (and s (sprite-idx s) (sprite--decommissioned-p (sprite-name s)))
+        (sprite-reset (sprite-name s))
+      (call-interactively #'sprite-reset)))
+  (sprite-list-refresh))
+
+(defun sprite-list-wipe ()
+  "Wipe the decommissioned sprite at point, or prompt for one."
+  (interactive)
+  (let ((s (sprite-list--entry-at-point)))
+    (if (and s (sprite-idx s) (sprite--decommissioned-p (sprite-name s)))
+        (when (yes-or-no-p (format "Wipe decommissioned sprite %s? " (sprite-name s)))
+          (sprite-wipe (sprite-name s)))
+      (call-interactively #'sprite-wipe)))
+  (sprite-list-refresh))
+
+(defun sprite-list-wipe-decommissioned ()
+  "Wipe all decommissioned sprites and refresh the overview buffer."
+  (interactive)
+  (call-interactively #'sprite-wipe-decommissioned)
+  (sprite-list-refresh))
+
 (defun sprite-list-restart ()
   "Restart the sprite at point."
   (interactive)
@@ -303,6 +351,11 @@ Updates the sprite's running status and refreshes the list."
      :inapt-if-not sprite-list--sprite-at-point-p)
     ("p" "Check/ping"   sprite-list-check
      :inapt-if-not sprite-list--sprite-at-point-p)]
+   ["Decommissioned"
+    ("ld" "Toggle shown" sprite-list-toggle-decommissioned)
+    ("u"  "Reset"        sprite-list-reset)
+    ("w"  "Wipe one"     sprite-list-wipe)
+    ("lw" "Wipe all"     sprite-list-wipe-decommissioned)]
    ["Navigate"
     ("o" "Open log"     sprite-list-open-log
      :inapt-if-not sprite-list--log-exists-at-point-p)

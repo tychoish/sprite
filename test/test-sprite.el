@@ -1331,7 +1331,19 @@ and `sprite-communication-fallback' is non-nil."
   (should (eq #'sprite-wipe-decommissioned (keymap-lookup sprite-mode-command-map "W")))
   (should (eq #'sprite-list-restart-all (keymap-lookup sprite-list-mode-map "R")))
   (should (eq #'sprite-list-start-sprites (keymap-lookup sprite-list-mode-map "S")))
-)
+  (should-not (keymap-lookup sprite-list-mode-map "D"))
+  (should-not (keymap-lookup sprite-list-mode-map "W"))
+  (should (eq #'sprite-list-toggle-decommissioned (keymap-lookup sprite-list-mode-map "l d")))
+  (should (eq #'sprite-list-reset (keymap-lookup sprite-list-mode-map "u")))
+  (should (eq #'sprite-list-wipe (keymap-lookup sprite-list-mode-map "w")))
+  (should (eq #'sprite-list-wipe-decommissioned (keymap-lookup sprite-list-mode-map "l w")))
+  (require 'test-helper nil t)
+  (when (fboundp 'transient-test/collect-keys)
+    (let ((keys (transient-test/collect-keys 'sprite-list-menu)))
+      (should (member "ld" keys))
+      (should (member "lw" keys))
+      (should-not (member "D" keys))
+      (should-not (member "W" keys)))))
 
 ;;;; Decommissioned sprite reset and wipe
 
@@ -1425,6 +1437,51 @@ and `sprite-communication-fallback' is non-nil."
         (should (file-exists-p (sprite-state-directory :full-name "work.2.live")))
         (should (equal (sprite-wipe-decommissioned t) '("other.0.c")))
         (should-not (file-exists-p (sprite-state-directory :full-name "other.0.c")))))))
+
+(ert-deftest sprite/list-toggle-and-actions-for-decommissioned ()
+  "Overview buffer can show, reset, and wipe decommissioned sprites."
+  (sprite-test/with-temp-state-dir
+    (sprite-test/with-registry
+      (let* ((full "work.0.old")
+             (s (sprite--make :name full :idx 0 :parent "work" :unique-name "old"))
+             (buf (get-buffer-create "*sprite-list-decomm-test*")))
+        (unwind-protect
+            (progn
+              (sprite--registry-put s)
+              (sprite--ensure-state-dir full)
+              (sprite--write-decommissioned-file full)
+              (cl-letf (((symbol-function 'sprite-instance-name) (lambda () "work"))
+                        ((symbol-function 'sprite-list--query-buffer-count) (lambda (_) nil))
+                        ((symbol-function 'sprite--running-p) (lambda (_) nil))
+                        ((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+                (with-current-buffer buf
+                  (sprite-list-mode)
+                  (sprite-list-refresh)
+                  (should-not (string-match-p "work\\.0\\.old" (buffer-string)))
+                  (sprite-list-toggle-decommissioned)
+                  (should (string-match-p "work\\.0\\.old" (buffer-string)))
+                  (should (string-match-p "(decommissioned)" (buffer-string)))
+                  (goto-char (point-min))
+                  (should (search-forward "work.0.old" nil t))
+                  (beginning-of-line)
+                  (sprite-list-reset)
+                  (should-not (sprite--decommissioned-p full))
+                  (sprite--write-decommissioned-file full)
+                  (sprite-list-refresh)
+                  (goto-char (point-min))
+                  (should (search-forward "work.0.old" nil t))
+                  (beginning-of-line)
+                  (sprite-list-wipe)
+                  (should-not (file-exists-p (sprite-state-directory :full-name full)))
+                  (sprite--ensure-state-dir full)
+                  (sprite--write-decommissioned-file full)
+                  (sprite-list-refresh)
+                  (should (string-match-p "work\\.0\\.old" (buffer-string)))
+                  (sprite-list-wipe-decommissioned)
+                  (should-not (file-exists-p (sprite-state-directory :full-name full)))
+                  (should-not (string-match-p "work\\.0\\.old" (buffer-string))))))
+          (when (buffer-live-p buf)
+            (kill-buffer buf)))))))
 
 (provide 'test-sprite)
 ;;; test-sprite.el ends here
