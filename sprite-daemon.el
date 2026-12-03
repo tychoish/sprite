@@ -51,6 +51,7 @@
 (defvar server-use-tcp)
 (defvar server-auth-dir)
 (defvar server-socket-dir)
+(defvar server-name)
 
 (defun sprite--live-p (s)
   "Return non-nil when S should appear in the overview list.
@@ -642,6 +643,102 @@ wiped full sprite names."
         (when (called-interactively-p 'interactive)
           (message "Wiped %d decommissioned sprite(s)" (length wiped)))
         wiped)))))
+
+(defun sprite-protected-names ()
+  "Return names of this instance and its parent, which must not be touched."
+  (let* ((own (sprite-instance-name))
+         (parts (sprite--parse-full-name own)))
+    (delq nil (list own
+                    (car parts)
+                    (bound-and-true-p server-name)))))
+
+(defun sprite--stale-state-reason (full)
+  "Return reason string when FULL's state dir holds only staleness, else nil.
+A directory is stale when it is a real directory (not a symlink)
+containing either nothing or only a DECOMMISSIONED marker."
+  (let* ((dir (sprite-state-directory :full-name full))
+         (files (and (file-directory-p dir)
+                     (not (file-symlink-p (directory-file-name dir)))
+                     (directory-files dir nil directory-files-no-dot-files-regexp))))
+    (cond
+     ((not (file-directory-p dir)) nil)
+     ((file-symlink-p (directory-file-name dir)) nil)
+     ((null files) "empty")
+     ((equal files '("DECOMMISSIONED")) "decommissioned-marker-only"))))
+
+(defun sprite--server-file-refused-p (file)
+  "Return non-nil when TCP server FILE names a refused connection."
+  (when-let* ((line (with-temp-buffer
+                      (insert-file-contents file nil 0 80)
+                      (car (split-string (buffer-string) "\n"))))
+              ((string-match "\\`\\([^: ]+\\):\\([0-9]+\\)" line)))
+    (condition-case nil
+        (progn (delete-process
+                (make-network-process :name "sprite-stale-probe" :noquery t
+                                      :host (match-string 1 line)
+                                      :service (string-to-number (match-string 2 line))))
+               nil)
+      (file-error t))))
+
+(defun sprite--stale-server-files ()
+  "Return server files in `server-auth-dir' whose connections are refused.
+Protected (current instance, parent, and `server-name') names are skipped."
+  (when (and (boundp 'server-auth-dir)
+             server-auth-dir
+             (file-directory-p server-auth-dir))
+    (let ((protected (sprite-protected-names)))
+      (seq-filter
+       (lambda (f)
+         (and (not (member (file-name-nondirectory f) protected))
+              (sprite--server-file-refused-p f)))
+       (directory-files server-auth-dir t directory-files-no-dot-files-regexp)))))
+
+;;;###autoload
+(defun sprite-cleanup-stale (&optional dry-run)
+  "Find, and optionally delete, stale sprite state dirs and server files.
+Stale state directories belong to non-running, unprotected sprites and
+contain nothing or only a DECOMMISSIONED marker.  Stale server files in
+`server-auth-dir' are unprotected files whose TCP connection is refused.
+When DRY-RUN is non-nil, report candidates without deleting anything.
+Returns a plist with `:dry-run', `:found', `:removed', and
+`:stale-server-files'."
+  (interactive "P")
+  (let ((protected (sprite-protected-names))
+        found removed stale-files)
+    (dolist (full (sprite--discover-state-dirs))
+      (unless (or (member full protected)
+                  (sprite--running-p full))
+        (when-let* ((reason (sprite--stale-state-reason full)))
+          (let* ((dir (sprite-state-directory :full-name full))
+                 (entry (list :name full
+                              :directory (expand-file-name dir)
+                              :reason reason)))
+            (push entry found)
+            (unless dry-run
+              (condition-case err
+                  (progn
+                    (when (equal reason "decommissioned-marker-only")
+                      (delete-file (expand-file-name "DECOMMISSIONED" dir)))
+                    (delete-directory dir)
+                    (sprite--registry-remove full)
+                    (push entry removed))
+                (error (setf (plist-get (car found) :error)
+                             (error-message-string err)))))))))
+    (setq stale-files (sprite--stale-server-files))
+    (unless dry-run
+      (mapc #'delete-file stale-files))
+    (setq found (nreverse found)
+          removed (nreverse removed))
+    (when (called-interactively-p 'interactive)
+      (if dry-run
+          (message "Found %d stale state dir(s) and %d stale server file(s)"
+                   (length found) (length stale-files))
+        (message "Removed %d stale state dir(s) and %d stale server file(s)"
+                 (length removed) (length stale-files))))
+    (list :dry-run (and dry-run t)
+          :found found
+          :removed removed
+          :stale-server-files stale-files)))
 
 (defun sprite--direct-target (full-name)
   "Return the sprite-direct TARGET string for FULL-NAME.
