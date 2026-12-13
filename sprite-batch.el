@@ -323,6 +323,97 @@ prefix \"[startup]\"."
 ;;;###autoload
 (defalias 'sprite-run-startup-operations #'sprite-batch-startup)
 
+;;;; Startup lifecycle: GC suspension and timing
+
+(defcustom sprite-startup-gc-suppress t
+  "When non-nil, `sprite-startup-run' suspends GC while startup operations run.
+Only applies to interactive sessions."
+  :type 'boolean
+  :group 'sprite-batch)
+
+(defcustom sprite-startup-gc-restore-timeout 15
+  "Idle seconds after which suspended GC settings are restored regardless.
+Settings are normally restored when the startup batch finishes."
+  :type 'number
+  :group 'sprite-batch)
+
+(defvar sprite-startup-complete-time nil
+  "Time recorded by `sprite-startup-mark-complete'.")
+
+(defvar sprite-startup-end-to-end-time nil
+  "Duration from `before-init-time' until startup operations finished.")
+
+(defvar sprite-batch--saved-gc nil
+  "Saved `(GC-CONS-THRESHOLD . GC-CONS-PERCENTAGE)' during the startup batch.")
+
+(defvar sprite-batch--gc-timer nil
+  "Debounced idle timer that runs `garbage-collect' after startup.")
+
+;;;###autoload
+(defun sprite-startup-mark-complete ()
+  "Record `sprite-startup-complete-time' the first time this runs.
+Add to `emacs-startup-hook' to measure time spent in user init."
+  (setq sprite-startup-complete-time (or sprite-startup-complete-time (current-time))))
+
+(defun sprite-batch--schedule-gc ()
+  "Run `garbage-collect' once Emacs has been idle for a few seconds."
+  (when (timerp sprite-batch--gc-timer)
+    (cancel-timer sprite-batch--gc-timer))
+  (setq sprite-batch--gc-timer
+        (run-with-idle-timer 8 nil (lambda ()
+                                     (setq sprite-batch--gc-timer nil)
+                                     (garbage-collect)))))
+
+(defun sprite-batch--suspend-gc ()
+  "Save GC settings, suspend collection, and arm the restore timeout."
+  (unless sprite-batch--saved-gc
+    (setq sprite-batch--saved-gc (cons gc-cons-threshold gc-cons-percentage)))
+  (setq gc-cons-threshold most-positive-fixnum
+        gc-cons-percentage 1.0)
+  (run-with-idle-timer sprite-startup-gc-restore-timeout nil #'sprite-batch--restore-gc))
+
+(defun sprite-batch--restore-gc ()
+  "Restore GC settings saved by `sprite-batch--suspend-gc', once."
+  (when sprite-batch--saved-gc
+    (setq gc-cons-threshold (car sprite-batch--saved-gc)
+          gc-cons-percentage (cdr sprite-batch--saved-gc)
+          sprite-batch--saved-gc nil)
+    (unless noninteractive
+      (sprite-batch--schedule-gc))))
+
+;;;###autoload
+(defun sprite-startup-report-timing ()
+  "Restore startup GC settings and log init, user, and wall startup times."
+  (sprite-batch--restore-gc)
+  (let ((inhibit-message t)
+        (id (sprite-instance-name))
+        (wall (setq sprite-startup-end-to-end-time
+                    (or sprite-startup-end-to-end-time (time-since before-init-time)))))
+    (message "[emacs]: <%s> init time %s" id
+             (float-time (time-subtract after-init-time before-init-time)))
+    (when sprite-startup-complete-time
+      (message "[emacs]: <%s> user time %s" id
+               (float-time (time-subtract sprite-startup-complete-time before-init-time))))
+    (message "[emacs]: <%s> wall time %s" id (float-time wall))))
+
+;;;###autoload
+(defun sprite-startup-run (&rest args)
+  "Run `sprite-startup-operations', then call `sprite-startup-report-timing'.
+When `sprite-startup-gc-suppress' is non-nil in an interactive session, GC
+is suspended until the batch finishes.  ARGS are keyword arguments for
+`sprite-batch-startup'; `:delay' defaults to 0 and any `:on-done' runs
+after the timing report.  Intended for `emacs-startup-hook'."
+  (when (and sprite-startup-gc-suppress (not noninteractive))
+    (sprite-batch--suspend-gc))
+  (let ((on-done (plist-get args :on-done))
+        (rest (map-into (map-remove (lambda (k _) (eq k :on-done)) args) 'plist)))
+    (apply #'sprite-batch-startup
+           (append rest
+                   (list :delay 0
+                         :on-done (lambda ()
+                                    (sprite-startup-report-timing)
+                                    (when on-done (funcall on-done))))))))
+
 ;;;###autoload
 (defun sprite-batch-cancel (&optional target)
   "Cancel in-flight batch execution identified by TARGET.
