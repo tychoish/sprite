@@ -1022,14 +1022,15 @@ sprites already running to populate the in-memory registry immediately."
   ;; populated, so `sprite--registry-deserialize' must run first.
   (add-hook 'savehist-mode-hook #'sprite--registry-deserialize -10)
   (add-hook 'savehist-mode-hook #'sprite-defs-activate)
-  (add-hook 'savehist-mode-hook #'sprite--discover-and-sync-registry 10)
+  (add-hook 'savehist-mode-hook #'sprite--discover-and-sync-registry -5)
   ;; `savehist-mode-hook' only fires on the transition to enabled; if
   ;; `savehist-mode' is already on by the time `sprite-mode' is turned on,
   ;; run the same reconciliation steps directly.
   (when (bound-and-true-p savehist-mode)
-    (sprite--registry-deserialize)
-    (sprite-defs-activate))
+    (sprite--registry-deserialize))
   (sprite--discover-and-sync-registry)
+  (when (bound-and-true-p savehist-mode)
+    (sprite-defs-activate))
   (sprite-mode--bind-map-prefix))
 
 (defun sprite-mode--disable ()
@@ -1048,6 +1049,9 @@ own. See `sprite-mode-command-map' for commands, nested per
 `sprite-mode-map-prefix'; bind directly into this map for anything that
 should be active unconditionally whenever `sprite-mode' is on.")
 
+(defvar sprite-mode--active (bound-and-true-p sprite-mode)
+  "Non-nil after Sprite management has been initialized.")
+
 ;;;###autoload
 (define-minor-mode sprite-mode
   "Global minor mode for managing sprite (subordinate Emacs daemon) state.
@@ -1058,9 +1062,17 @@ See `sprite-mode-map' and `sprite-mode-command-map'."
   :global t
   :group 'sprite
   :keymap sprite-mode-map
-  (if sprite-mode
-      (sprite-mode--enable)
-    (sprite-mode--disable)))
+  (cond
+   ((and sprite-mode (not sprite-mode--active))
+    (setq sprite-mode--active t)
+    (condition-case err
+        (sprite-mode--enable)
+      (error
+       (sprite-mode -1)
+       (signal (car err) (cdr err)))))
+   ((and (not sprite-mode) sprite-mode--active)
+    (sprite-mode--disable)
+    (setq sprite-mode--active nil))))
 
 (provide 'sprite-daemon)
 ;;; sprite-daemon.el ends here
