@@ -16,6 +16,38 @@
 
 (require 'sprite)
 (require 'seq)
+(require 'cl-lib)
+
+;;;###autoload
+(cl-defun sprite-state-load-site-conf
+    (&key name (directory (expand-file-name "user" user-emacs-directory)))
+  "Require the configuration feature NAME from DIRECTORY.
+NAME is a nonempty string naming a feature and its file, without extension.
+DIRECTORY defaults to user/ under `user-emacs-directory' and is added to
+`load-path'.  Return the feature symbol.  Already provided features are
+not loaded again.  Missing files and errors in configuration are reported."
+  (unless (and (stringp name) (not (equal name ""))
+               (equal name (file-name-nondirectory name)))
+    (user-error "Configuration name must be a nonempty file basename"))
+  (let ((directory (expand-file-name directory)))
+    (add-to-list 'load-path directory)
+    (require (intern name) (expand-file-name name directory))))
+
+;;;###autoload
+(defun sprite-state-load-site-conf-from-directory (&optional directory)
+  "Require every .el configuration feature in DIRECTORY, in filename order.
+DIRECTORY defaults to user/ under `user-emacs-directory'.  Each file must
+provide the feature matching its basename.  Add DIRECTORY to `load-path'
+and skip already provided features.  Report missing directories and errors
+in configuration to the caller."
+  (let ((directory (expand-file-name
+                    (or directory (expand-file-name "user" user-emacs-directory)))))
+    (add-to-list 'load-path directory)
+    (seq-do (lambda (file)
+              (sprite-state-load-site-conf
+               :name (file-name-sans-extension (file-name-nondirectory file))
+               :directory directory))
+            (directory-files directory t "\\.el\\'"))))
 
 (defgroup sprite-state nil
   "Opt-in state persistence for sprite instances."

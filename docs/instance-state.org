@@ -49,6 +49,26 @@ or safely revert state variables.  Set options before enabling, and disable and
 re-enable the mode to apply desktop selection changes.  Read and filesystem
 failures are reported to the caller.
 
+* Site Configuration
+
+Load every =.el= file in =~/.emacs.d/user/= in filename order:
+
+#+begin_src emacs-lisp
+(sprite-state-load-site-conf-from-directory)
+#+end_src
+
+Pass a directory to select another configuration directory, or require a single
+named configuration:
+
+#+begin_src emacs-lisp
+(sprite-state-load-site-conf-from-directory "~/site-config")
+(sprite-state-load-site-conf :name "personal" :directory "~/.emacs.d/user")
+#+end_src
+
+Both helpers add the expanded directory to =load-path=.  Files must provide the
+feature matching their basename (for example, =(provide 'personal)=).  Features
+already provided are skipped; missing files and configuration errors propagate.
+
 * Staged Asynchronous Restore
 
 By default, desktop restoration is synchronous (=sprite-state-desktop-restore-style= is ='eager=).
