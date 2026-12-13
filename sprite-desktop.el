@@ -29,7 +29,7 @@
   :group 'sprite-state
   :prefix "sprite-desktop-")
 
-(defcustom sprite-desktop-eager-count 3
+(defcustom sprite-desktop-eager-count 1
   "Number of desktop entries to restore synchronously at startup."
   :type 'natnum
   :group 'sprite-desktop)
