@@ -565,13 +565,38 @@
 
 (ert-deftest sprite-batch/malformed-entries-signal-user-error ()
   (dolist (entry '((:op) (:op ignore :bogus 1) (:op ignore :args)
+                   (:name "only-name")
+                   (:op ignore :form (ignore) :name "both")
                    (:form (ignore) :name "x" :args (1))))
     (should-error (sprite-batch--resolve-entry entry nil) :type 'user-error)))
 
 (ert-deftest sprite-batch/entry-label-prefers-name ()
   (should (equal (car (sprite-batch--resolve-entry '(:op ignore :name "quiet") nil))
                  "quiet"))
+  (should (equal (car (sprite-batch--resolve-entry '(:name "named-first" :op ignore) nil))
+                 "named-first"))
   (should (eq (car (sprite-batch--resolve-entry '(:op ignore) nil)) 'ignore)))
+
+(ert-deftest sprite-batch/op-entry-name-first-runs-and-logs-only-name ()
+  "`:name' before `:op' runs `:op' and error/timing logs omit `:args'."
+  (let ((sprite-test--entry-calls nil)
+        (messages nil)
+        (noninteractive t))
+    (sprite-run-batch
+     :ops '((:name "with-args" :op sprite-test--entry-args :args (secret-arg))))
+    (should (equal sprite-test--entry-calls '((args secret-arg))))
+    (cl-letf (((symbol-function 'message)
+               (lambda (fmt &rest args) (push (apply #'format fmt args) messages))))
+      (sprite-run-batch
+       :ops '((:name "bad-op" :op sprite-test--missing-fn :args (secret-arg))
+              (:op sprite-test--missing-fn :args (secret-arg) :bogus 1))))
+    (should (seq-some (lambda (m) (string-match-p
+                                   "sprite-run-batch operation \"bad-op\" failed" m))
+                      messages))
+    (should (seq-some (lambda (m) (string-match-p
+                                   "sprite-run-batch operation sprite-test--missing-fn failed" m))
+                      messages))
+    (should-not (seq-some (lambda (m) (string-match-p "secret-arg" m)) messages))))
 
 (ert-deftest sprite-batch/failure-message-names-source-op-and-error ()
   "A failing operation reports sprite-run-batch, what failed, and the error."
