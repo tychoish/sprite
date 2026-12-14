@@ -677,5 +677,66 @@
         (should (string-match-p "<test-daemon> wall time" (nth 2 msgs)))
         (should sprite-startup-end-to-end-time)))))
 
+(ert-deftest sprite-batch/run-interactive-only-skips-when-noninteractive ()
+  "`sprite-run-batch' with `:interactive-only' skips batch sessions and runs interactively."
+  (let ((ran nil)
+        (done nil)
+        (noninteractive t))
+    (should (eq (sprite-run-batch
+                 :operations (list (lambda () (setq ran t)))
+                 :on-done (lambda () (setq done t))
+                 :interactive-only t)
+                #'ignore))
+    (should-not ran)
+    (should-not done))
+  (let ((noninteractive nil)
+        (timers nil))
+    (cl-letf (((symbol-function 'run-with-idle-timer)
+               (lambda (secs _repeat fn &rest _)
+                 (let ((rec (list secs fn)))
+                   (push rec timers)
+                   rec)))
+              ((symbol-function 'cancel-timer)
+               (lambda (timer)
+                 (setq timers (delete timer timers)))))
+      (let ((cancel-fn (sprite-run-batch
+                        :operations (list #'ignore)
+                        :run-after 10
+                        :interactive-only t)))
+        (should (= (length timers) 1))
+        (funcall cancel-fn)
+        (should (null timers))))))
+
+(ert-deftest sprite-batch/entry-interactive-only-skips-when-noninteractive ()
+  "`:op' and `:form' entries with `:interactive-only' are no-ops when noninteractive."
+  (let ((noninteractive t)
+        (sprite-test--entry-calls nil))
+    (should (eq (cdr (sprite-batch--resolve-entry
+                      '(:op sprite-test--entry-nilary :interactive-only t) nil))
+                #'ignore))
+    (should (eq (cdr (sprite-batch--resolve-entry
+                      '(:form (push 'skipped sprite-test--entry-calls)
+                        :name "skip-form" :interactive-only t)
+                      nil))
+                #'ignore))
+    (sprite-run-batch
+     :ops '((:op sprite-test--entry-nilary :interactive-only t)
+            (:form (push 'form-skipped sprite-test--entry-calls)
+             :name "skip-form" :interactive-only t)
+            (:form (push 'ran sprite-test--entry-calls)
+             :name "run-form")))
+    (should (equal sprite-test--entry-calls '(ran))))
+  (let ((noninteractive nil)
+        (sprite-test--entry-calls nil))
+    (let ((op-entry (sprite-batch--resolve-entry
+                     '(:op sprite-test--entry-nilary :interactive-only t) nil))
+          (form-entry (sprite-batch--resolve-entry
+                       '(:form (push 'form-ran sprite-test--entry-calls)
+                         :name "run-form" :interactive-only t)
+                       nil)))
+      (funcall (cdr op-entry))
+      (funcall (cdr form-entry))
+      (should (equal sprite-test--entry-calls '(form-ran nilary))))))
+
 (provide 'test-sprite-batch)
 ;;; test-sprite-batch.el ends here
