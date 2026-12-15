@@ -293,5 +293,13 @@
   (should (equal (alist-get 'magit-dash-prune-cache-dir sprite-state-mappings)
                  "magit-dash-gh-prune/")))
 
+(ert-deftest sprite-state-set-up-custom-file-sets-instance-path ()
+  "Verify `sprite-state-set-up-custom-file' points `custom-file' to instance state."
+  (let ((custom-file nil))
+    (cl-letf (((symbol-function 'sprite-state-path)
+               (lambda (name) (concat "/state/host-inst-" name))))
+      (should (equal (sprite-state-set-up-custom-file) "/state/host-inst-custom.el"))
+      (should (equal custom-file "/state/host-inst-custom.el")))))
+
 (provide 'test-sprite-state-defaults)
 ;;; test-sprite-state-defaults.el ends here

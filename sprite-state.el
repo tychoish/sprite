@@ -386,6 +386,14 @@ Call before consumers initialize.  This does not load optional packages."
     (set-file-modes path #o700)))
 
 ;;;###autoload
+(defun sprite-state-set-up-custom-file ()
+  "Set `custom-file' to the instance-scoped `custom.el' path.
+Intended for early `after-init-hook' (at negative depth) so writers
+such as `package--save-selected-packages-1' do not fall back to
+`user-init-file'."
+  (setq custom-file (sprite-state-path "custom.el")))
+
+;;;###autoload
 (defun sprite-state-agent-shell-state-path (path)
   "Return agent-shell state directory for PATH in this sprite instance."
   (file-name-concat (sprite-state-path "agent-shell") path))
