@@ -57,6 +57,11 @@
     (should (file-in-directory-p savehist-file user-emacs-directory))
     (should (file-in-directory-p recentf-save-file user-emacs-directory))))
 
+(ert-deftest sprite-state/root-is-unscoped-state-directory ()
+  (let ((user-emacs-directory "/tmp/sprite-root-test/"))
+    (should (equal (sprite-state-root) "/tmp/sprite-root-test/state/"))
+    (should (string-prefix-p (sprite-state-root) (sprite-state-path "x.el")))))
+
 (ert-deftest sprite-state/mappings-opt-in-and-later-declaration ()
   (sprite-state-test/with-directory
     (let ((sprite-state-mappings '((sprite-state-test-variable . "projects.el"))))
