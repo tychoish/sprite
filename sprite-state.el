@@ -18,6 +18,9 @@
 (require 'seq)
 (require 'cl-lib)
 
+(declare-function dired-goto-file "dired" (file))
+(declare-function dired-flag-file-deletion "dired" (arg &optional interactive))
+
 ;;;###autoload
 (cl-defun sprite-state-load-site-conf
     (&key name (directory (expand-file-name "user" user-emacs-directory)))
@@ -128,6 +131,12 @@ it is next enabled."
 
 (defcustom sprite-state-recentf-enabled nil
   "When non-nil, manage Recentf while the state mode is enabled."
+  :type 'boolean :group 'sprite-state)
+
+(defcustom sprite-state-recentf-deferred t
+  "When non-nil, defer starting `recentf-mode' until file open or idle.
+Reduces `sprite-state-global-mode' startup time by loading `recentf'
+and reading `recentf-save-file' on first file visit or idle timer."
   :type 'boolean :group 'sprite-state)
 
 (defvaralias 'sprite-state-managed-settings 'sprite-state-settings)
@@ -333,6 +342,7 @@ Return the first error after attempting every cleanup operation."
     (funcall mode 1)))
 
 (defvar sprite-state--desktop-timer nil)
+(defvar sprite-state--recentf-timer nil)
 (defvar sprite-state--last-save-time nil)
 (defvar sprite-state--desktop-directory nil)
 (defvar sprite-state--active nil)
@@ -345,6 +355,7 @@ Return the first error after attempting every cleanup operation."
 (defvar desktop-buffers-not-to-save)
 (defvar desktop-files-not-to-save)
 (declare-function savehist-save "savehist" (&optional auto-save))
+(declare-function recentf-track-opened-file "recentf" ())
 (declare-function desktop-read "desktop" (dirname))
 (declare-function desktop-restore-file-buffer "desktop" (buffer-filename buffer-name buffer-misc))
 (declare-function desktop-save "desktop" (dirname &optional release))
@@ -356,9 +367,12 @@ Return the first error after attempting every cleanup operation."
 ;;;###autoload
 (defun sprite-state-configure ()
   "Apply selected instance state mappings and optional lock policy.
+Create parent directories for the selected paths before consumers write.
 Call before consumers initialize.  This does not load optional packages."
   (seq-do (lambda (mapping)
-            (set-default (car mapping) (sprite-state-path (cdr mapping))))
+            (let ((path (sprite-state-path (cdr mapping))))
+              (make-directory (file-name-directory path) t)
+              (set-default (car mapping) path)))
           sprite-state-mappings)
   (when sprite-state-locks-enabled
     (let ((path (if (equal (sprite-instance-name) "solo")
@@ -374,6 +388,59 @@ Call before consumers initialize.  This does not load optional packages."
             `(("\\`/.*/\\([^/]+\\)\\'" ,(concat (file-name-as-directory path) "\\1") t)))))
   (when sprite-state-auto-save-enabled
     (sprite-state-setup-auto-save)))
+
+;;;###autoload
+(defun sprite-state-cleanup-candidates (&optional directory)
+  "Return stale local Emacs lock files beneath DIRECTORY.
+DIRECTORY defaults to `user-emacs-directory'.  Inspect its immediate
+children and recursively inspect its state/ subdirectory.  Do not follow
+directory symlinks.  Only .# symlinks owned by the current user on this
+host with an absent process are candidates.  Preserve foreign, live, and
+unrecognized locks, and all history, plans, backups, and session data.
+Remote directories are rejected.  This function does not modify files."
+  (when (file-remote-p (or directory user-emacs-directory))
+    (user-error "State cleanup requires a local directory"))
+  (let* ((directory (file-name-as-directory
+                     (expand-file-name (or directory user-emacs-directory))))
+         (state (expand-file-name "state" directory))
+         (owner (concat "\\`" (regexp-quote (user-login-name)) "@"
+                        (regexp-quote (system-name))
+                        "\\.\\([0-9]+\\)\\(?:[:.][0-9]+\\)?\\'"))
+         (files (directory-files directory t "\\`\\.#"))
+         candidates)
+    (when (and (file-directory-p state) (not (file-symlink-p state)))
+      (setq files (append files (directory-files-recursively state "\\`\\.#"))))
+    (dolist (file files)
+      (when-let* ((target (file-symlink-p file))
+                  ((string-match owner target))
+                  (pid (string-to-number (match-string 1 target)))
+                  ((> pid 0))
+                  ((not (process-attributes pid))))
+        (push file candidates)))
+    (sort candidates #'string-lessp)))
+
+;;;###autoload
+(defun sprite-state-cleanup-review (&optional directory)
+  "Flag stale local locks in a Dired buffer for human review.
+Inspect DIRECTORY as in `sprite-state-cleanup-candidates'.  Nothing is
+deleted; use Dired's execute command after reviewing the flagged files.
+Return the Dired buffer, or nil when there are no candidates."
+  (interactive (list (when current-prefix-arg
+                       (read-directory-name "Inspect state under: "))))
+  (require 'dired)
+  (let ((files (sprite-state-cleanup-candidates directory)))
+    (if (null files)
+        (progn (message "No stale local state locks found") nil)
+      (let ((buffer (dired-noselect
+                     (cons (expand-file-name (or directory user-emacs-directory))
+                           files))))
+        (with-current-buffer buffer
+          (dolist (file files)
+            (when (dired-goto-file file)
+              (dired-flag-file-deletion 1))))
+        (when (called-interactively-p 'interactive)
+          (pop-to-buffer buffer))
+        buffer))))
 
 ;;;###autoload
 (defun sprite-state-setup-auto-save ()
@@ -478,6 +545,28 @@ This may be called later in startup after setting
          (sprite-desktop--disable-hooks))
        (signal (car err) (cdr err))))))
 
+(defun sprite-state--cancel-recentf-deferral ()
+  "Cancel pending deferred `recentf-mode' startup triggers."
+  (remove-hook 'find-file-hook #'sprite-state--start-recentf-deferred)
+  (advice-remove 'recentf-open #'sprite-state--start-recentf-deferred)
+  (advice-remove 'recentf-open-files #'sprite-state--start-recentf-deferred)
+  (when (timerp sprite-state--recentf-timer)
+    (cancel-timer sprite-state--recentf-timer)
+    (setq sprite-state--recentf-timer nil)))
+
+(defun sprite-state--start-recentf-deferred (&rest _)
+  "Start `recentf-mode' once on demand and track the current file if any."
+  (sprite-state--cancel-recentf-deferral)
+  (when (and (bound-and-true-p sprite-state-global-mode)
+             sprite-state-recentf-enabled
+             (not (bound-and-true-p recentf-mode)))
+    (let ((inhibit-message t)
+          (message-log-max nil))
+      (sprite-state--start-mode 'recentf 'recentf-mode))
+    (when (and (buffer-file-name)
+               (fboundp 'recentf-track-opened-file))
+      (recentf-track-opened-file))))
+
 ;;;###autoload
 (define-minor-mode sprite-state-global-mode
   "Manage the opt-in state lifecycle for this instance.
@@ -491,6 +580,7 @@ independent of `sprite-mode'."
   :group 'sprite-state
   (cond
    ((not sprite-state-global-mode)
+    (sprite-state--cancel-recentf-deferral)
     (let ((failure (sprite-state--stop-owned-modes t)))
       (when (fboundp 'sprite-desktop-pause)
         (sprite-desktop-pause))
@@ -513,13 +603,24 @@ independent of `sprite-mode'."
           (sprite-state--add-hooks)
           (sprite-state-enable-commands)
           (sprite-state--start-mode 'savehist 'savehist-mode)
-          (let ((inhibit-message t)
-                (message-log-max nil))
-            (sprite-state--start-mode 'recentf 'recentf-mode))
+          (when (and sprite-state-recentf-enabled
+                     (not (bound-and-true-p recentf-mode)))
+            (if sprite-state-recentf-deferred
+                (progn
+                  (add-hook 'find-file-hook #'sprite-state--start-recentf-deferred -90)
+                  (advice-add 'recentf-open :before #'sprite-state--start-recentf-deferred)
+                  (advice-add 'recentf-open-files :before #'sprite-state--start-recentf-deferred)
+                  (unless noninteractive
+                    (setq sprite-state--recentf-timer
+                          (run-with-idle-timer 2 nil #'sprite-state--start-recentf-deferred))))
+              (let ((inhibit-message t)
+                    (message-log-max nil))
+                (sprite-state--start-mode 'recentf 'recentf-mode))))
           (unless sprite-state-desktop-deferred
             (sprite-state-start-desktop))
           (setq sprite-state--active t))
-      (error (sprite-state--stop-owned-modes)
+      (error (sprite-state--cancel-recentf-deferral)
+             (sprite-state--stop-owned-modes)
              (when sprite-state--desktop-timer
                (cancel-timer sprite-state--desktop-timer)
                (setq sprite-state--desktop-timer nil))

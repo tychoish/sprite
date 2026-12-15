@@ -342,6 +342,7 @@ Returns nil on connection failure or server error."
         (when (buffer-live-p buf)
           (kill-buffer buf))))))
 
+;;;###autoload
 (cl-defun sprite-direct-call-and-read (target form &key timeout)
   "Evaluate FORM in the Emacs server at TARGET; return the read Lisp value.
 Drop-in replacement for `sprite--call-and-read' in sprite.el.
@@ -514,6 +515,7 @@ Evaluates `(symbol-value \\='SYMBOL)' in the sprite; returns nil on failure."
 
 ;;;; TCP server file utility
 
+;;;###autoload
 (defun sprite-direct-read-tcp-server-file (path)
   "Read the TCP server file at PATH; return its HOST:PORT:KEY string.
 Returns nil when PATH is absent or unreadable."

@@ -49,6 +49,78 @@ or safely revert state variables.  Set options before enabling, and disable and
 re-enable the mode to apply desktop selection changes.  Read and filesystem
 failures are reported to the caller.
 
+* State writers and startup ordering
+
+The default mappings already cover these package writers:
+
+| Default location          | Writer setting                   | State name                 |
+|---------------------------+----------------------------------+----------------------------|
+| hitl-plans/               | hitl-plan-directory              | hitl/                      |
+| projectile-bookmarks.eld  | projectile-known-projects-file   | projectile-bookmarks.eld   |
+| projectile-frecency.eld   | projectile-frecency-file         | projectile-frecency.eld    |
+| recentf.eld (or recentf)  | recentf-save-file                | recentf.el                 |
+| history                   | savehist-file                   | history.el                 |
+
+HITL writes plans through =hitl-plan-save=; plans can retain their own
+directory after creation.  Projectile writes known projects through
+=projectile-save-known-projects= and persists file visit scores through
+its frecency setting.  Recentf and Savehist write on save timers and exit.
+The installed Projectile version may use a different historical filename;
+check its variable definitions before adding a mapping for an old name.
+
+Call =sprite-state-configure= before activating consumers, including
+package initialization that may create plans.  Enabling the state mode in
+a later startup batch only redirects subsequent writes.  Configure now
+creates parent directories for every selected mapping, including nested
+paths.  Changing paths does not move or merge existing state.  Preserve
+old plans and histories until their contents have been reconciled with
+the appropriate instance.  Test subprocesses need temporary state roots
+or explicit temporary persistence paths as well.
+
+* Review stale locks
+
+=M-x sprite-state-cleanup-review= opens Dired with deletion flags on
+stale local Emacs lock symlinks.  Review them and use Dired's execute
+command to delete them.  Calling the command does not delete anything.
+With a prefix argument, choose a configuration directory to inspect.
+=sprite-state-cleanup-candidates= returns the same paths programmatically.
+
+Inspection covers the configuration root and recursively its =state/=
+directory.  Directory symlinks are not followed, and remote directories
+are rejected.  Only =.#= symlinks naming the current user and host with
+an absent PID are flagged.  Live, foreign, malformed, and regular lock
+files are preserved.  Histories, plans, backups, and desktops are never
+inferred to be disposable from their age.  PID status is a snapshot;
+refresh the review before executing an old deletion list.
+
+=sprite-cleanup-stale= separately supports a dry run for empty or
+marker-only daemon directories and refused TCP server connections.
+=sprite-wipe= removes decommissioned daemon metadata after checking that
+the instance is stopped; it does not enumerate every package state file
+that the child wrote under its own instance prefix.
+
+* Worker storage and availability
+
+Package state currently uses host and instance prefixes in a shared
+=state/= directory.  Daemon metadata already has per-worker directories
+under the controller's sprite root.  A directory layout option would need
+to place all child package state beneath a worker-owned root, pass that
+root to the child at startup, and retain a way to discover existing
+prefixed state.  Desktop filenames and lock names must resolve through
+the same layout.  Wiping a worker could then review and remove its state
+and generated configuration together, while retaining shared init files.
+
+=sprite-define= declares named workers for synchronous or idle startup.
+=sprite-get-or-create-next= starts a worker on demand if none is free,
+subject to =sprite-max-count=.  These do not provide ongoing supervision
+of a minimum running count.  Definition activation currently promotes a
+matching registry entry without verifying that its daemon is alive.
+A reconciliation mechanism should probe liveness, restart stopped
+declared workers with their existing identity, exclude decommissioned
+workers, and create workers until the configured minimum is satisfied.
+Run it only in controllers, with bounded retries after startup failures;
+workers should not recursively maintain pools of their own.
+
 * Site Configuration
 
 Load every =.el= file in =~/.emacs.d/user/= in filename order:

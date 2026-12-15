@@ -39,12 +39,15 @@
 (require 'seq)
 (require 'subr-x)
 (require 'map)
-(require 'savehist)
 (require 'sprite)
-(require 'sprite-direct)
-(require 'sprite-system)
 
+(declare-function sprite-direct-call-and-read "sprite-direct")
+(declare-function sprite-direct-read-tcp-server-file "sprite-direct")
+(declare-function sprite-system-add-on-idle "sprite-system")
+(declare-function sprite-system-remove-on-idle "sprite-system")
 (declare-function sprite-list "sprite-list")
+(defvar savehist-additional-variables)
+(defvar savehist-mode)
 
 ;; server.el variables; server.el is loaded by any running daemon but may be
 ;; absent in batch/test contexts.
@@ -249,6 +252,7 @@ For each provisional entry whose :parent matches `sprite-instance-name':
                (sprite--registry-put new-s)
                (sprite--registry-remove (sprite-name s))))
             (t
+             (require 'sprite-system)
              (sprite-system-add-on-idle #'sprite-defs-activate-idle-check))))))
      (sprite--registry-all))))
 
@@ -256,6 +260,7 @@ For each provisional entry whose :parent matches `sprite-instance-name':
   "Idle hook: activate pending definitions; deregister when none remain."
   (sprite-defs-activate)
   (unless (seq-some #'sprite--provisional-p (sprite--registry-all))
+    (require 'sprite-system)
     (sprite-system-remove-on-idle #'sprite-defs-activate-idle-check)))
 
 ;;;; Communication and eval
@@ -321,6 +326,7 @@ unreadable.  Process errors propagate to the caller."
         (error nil)))))
 (defun sprite--call-and-read-direct (name form)
   "Evaluate FORM in sprite NAME using the direct-socket backend."
+  (require 'sprite-direct)
   (sprite-direct-call-and-read (sprite--direct-target name) form))
 
 (defun sprite--call-and-read (name form)
@@ -747,9 +753,11 @@ via `sprite-direct-read-tcp-server-file' if present; otherwise returns
 FULL-NAME as a Unix socket name."
   (if (and (bound-and-true-p server-use-tcp)
            (bound-and-true-p server-auth-dir))
-      (or (sprite-direct-read-tcp-server-file
-           (expand-file-name full-name server-auth-dir))
-          full-name)
+      (progn
+        (require 'sprite-direct)
+        (or (sprite-direct-read-tcp-server-file
+             (expand-file-name full-name server-auth-dir))
+            full-name))
     full-name))
 
 ;;;; Uptime formatting and remote frames
@@ -1015,6 +1023,7 @@ Registers `sprite--registry-saved' with `savehist-additional-variables' and
 hooks the serialize/deserialize/activate/discovery steps onto `savehist' so
 the registry survives across sessions, then scans the filesystem for
 sprites already running to populate the in-memory registry immediately."
+  (require 'savehist)
   (add-to-list 'savehist-additional-variables 'sprite--registry-saved)
   (add-hook 'savehist-save-hook #'sprite--registry-serialize)
   ;; Explicit depths, not call order: `sprite-defs-activate' and

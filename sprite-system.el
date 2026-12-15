@@ -17,7 +17,11 @@
 
 ;;; Code:
 
-(require 'dbus nil t)
+(eval-when-compile (require 'dbus nil t))
+
+(defvar dbus-debug nil)
+(declare-function dbus-register-signal "dbus" (bus service path interface signal handler &rest args))
+(declare-function dbus-unregister-object "dbus" (object))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;;
@@ -117,6 +121,10 @@ GOING-TO-SLEEP is t when the system is suspending, nil on resume."
 (defun sprite-system-start-logind-watch ()
   "Register DBus signals to run sleep/wake/lock/screensaver hooks.
 Cancels any existing registrations first to prevent duplicates."
+  (when (and (featurep 'dbusbind)
+             (eq system-type 'gnu/linux)
+             (not (fboundp 'dbus-register-signal)))
+    (require 'dbus nil t))
   (when (sprite-system--logind-available-p)
     (sprite-system-stop-logind-watch)
     (setq sprite-system--logind-signal
