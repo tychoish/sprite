@@ -395,8 +395,10 @@ Call before consumers initialize.  This does not load optional packages."
 DIRECTORY defaults to `user-emacs-directory'.  Inspect its immediate
 children and recursively inspect its state/ subdirectory.  Do not follow
 directory symlinks.  Only .# symlinks owned by the current user on this
-host with an absent process are candidates.  Preserve foreign, live, and
-unrecognized locks, and all history, plans, backups, and session data.
+host, and instance-prefixed desktop-PID.lock files in state/ owned by
+this user and host, are candidates when their process is absent.
+Desktop locks must contain the same PID as their filename.  Preserve
+foreign, live, and unrecognized locks, and all saved session data.
 Remote directories are rejected.  This function does not modify files."
   (when (file-remote-p (or directory user-emacs-directory))
     (user-error "State cleanup requires a local directory"))
@@ -406,17 +408,38 @@ Remote directories are rejected.  This function does not modify files."
          (owner (concat "\\`" (regexp-quote (user-login-name)) "@"
                         (regexp-quote (system-name))
                         "\\.\\([0-9]+\\)\\(?:[:.][0-9]+\\)?\\'"))
+         (desktop-lock
+          (concat "\\`" (regexp-quote (car (sprite-conf-host-and-instance)))
+                  "-.+-desktop-\\([0-9]+\\)\\.lock"
+                  "\\(?:-" (regexp-quote (user-login-name)) "\\)?\\'"))
          (files (directory-files directory t "\\`\\.#"))
          candidates)
     (when (and (file-directory-p state) (not (file-symlink-p state)))
-      (setq files (append files (directory-files-recursively state "\\`\\.#"))))
+      (setq files (append files (directory-files-recursively
+                                 state "\\`\\.#\\|desktop-[0-9]+\\.lock"))))
     (dolist (file files)
-      (when-let* ((target (file-symlink-p file))
-                  ((string-match owner target))
-                  (pid (string-to-number (match-string 1 target)))
-                  ((> pid 0))
-                  ((not (process-attributes pid))))
-        (push file candidates)))
+      (let* ((target (file-symlink-p file))
+             (pid
+              (cond
+               ((and target (string-prefix-p ".#" (file-name-nondirectory file))
+                     (string-match owner target))
+                (string-to-number (match-string 1 target)))
+               ((and (not target)
+                     (string-match desktop-lock (file-name-nondirectory file)))
+                (let ((expected (match-string 1 (file-name-nondirectory file)))
+                      (attributes (file-attributes file)))
+                  (when (and (file-regular-p file)
+                             (equal (file-attribute-user-id attributes) (user-uid))
+                             (<= (file-attribute-size attributes) 32))
+                    (ignore-errors
+                      (with-temp-buffer
+                        (insert-file-contents-literally file nil 0 32)
+                        (when (string-match-p
+                               (concat "\\`" (regexp-quote expected) "[ \t\r\n]*\\'")
+                               (buffer-string))
+                          (string-to-number expected))))))))))
+        (when (and pid (> pid 0) (not (process-attributes pid)))
+          (push file candidates))))
     (sort candidates #'string-lessp)))
 
 ;;;###autoload

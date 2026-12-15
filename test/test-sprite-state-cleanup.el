@@ -10,6 +10,61 @@
 (require 'sprite-state)
 (require 'dired)
 
+(ert-deftest sprite-state-cleanup-checks-desktop-lock-owner-and-user-suffix ()
+  (let* ((directory (make-temp-file "sprite-cleanup-" t))
+         (state (expand-file-name "state" directory))
+         (host (car (sprite-conf-host-and-instance)))
+         (owned (expand-file-name
+                 (format "%s-work-desktop-12345.lock-%s" host (user-login-name))
+                 state))
+         (foreign (expand-file-name (concat host "-work-desktop-23456.lock") state))
+         (attributes-function (symbol-function 'file-attributes)))
+    (unwind-protect
+        (progn
+          (make-directory state t)
+          (write-region "12345\n" nil owned)
+          (write-region "23456" nil foreign)
+          (cl-letf (((symbol-function 'process-attributes) (lambda (_) nil))
+                    ((symbol-function 'file-attributes)
+                     (lambda (file &optional id-format)
+                       (let ((attributes (funcall attributes-function file id-format)))
+                         (when (equal file foreign)
+                           (setf (nth 2 attributes) (1+ (user-uid))))
+                         attributes))))
+            (should (equal (sprite-state-cleanup-candidates directory) (list owned)))))
+      (delete-directory directory t))))
+
+(ert-deftest sprite-state-cleanup-includes-stale-desktop-locks ()
+  (let* ((directory (make-temp-file "sprite-cleanup-" t))
+         (state (expand-file-name "state/nested" directory))
+         (host (car (sprite-conf-host-and-instance)))
+         (dead (expand-file-name (concat host "-work-desktop-12345.lock") state)))
+    (unwind-protect
+        (progn
+          (make-directory state t)
+          (dolist (entry `((,dead . "12345")
+                           (,(concat host "-work-desktop-54321.lock") . "54321")
+                           ("foreign-host-work-desktop-12345.lock" . "12345")
+                           (,(concat host "-work-desktop-23456.lock") . "12345")
+                           (,(concat host "-work-desktop-34567.lock") . "malformed")
+                           (,(concat host "-work-desktop-0.lock") . "0")
+                           (,(concat host "-work-desktop.el") . "desktop data")))
+            (write-region (cdr entry) nil (expand-file-name (car entry) state)))
+          (make-symbolic-link dead
+                              (expand-file-name
+                               (concat host "-work-desktop-45678.lock") state))
+          (cl-letf (((symbol-function 'process-attributes)
+                     (lambda (pid) (and (= pid 54321) '((comm . "emacs"))))))
+            (should (equal (sprite-state-cleanup-candidates directory) (list dead)))
+            (let ((buffer (sprite-state-cleanup-review directory)))
+              (unwind-protect
+                  (with-current-buffer buffer
+                    (let ((dired-marker-char ?D))
+                      (should (equal (dired-get-marked-files) (list dead)))))
+                (when buffer (kill-buffer buffer)))))
+          (should (file-exists-p dead)))
+      (delete-directory directory t))))
+
 (ert-deftest sprite-state-cleanup-preserves-live-foreign-and-unknown-locks ()
   (let* ((directory (make-temp-file "sprite-cleanup-" t))
          (state (expand-file-name "state/nested" directory))
