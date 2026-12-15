@@ -268,6 +268,7 @@
   (let ((sprite-state-global-mode nil)
         (sprite-state--active nil)
         (sprite-state-enabled-commands '(test-sprite-cmd-1 test-sprite-cmd-2))
+        (sprite-state-mappings nil)
         (sprite-state-desktop-enabled nil)
         (sprite-state-recentf-enabled nil))
     (put 'test-sprite-cmd-1 'disabled t)
@@ -283,6 +284,14 @@
       (when sprite-state-global-mode (sprite-state-global-mode -1))
       (put 'test-sprite-cmd-1 'disabled nil)
       (put 'test-sprite-cmd-2 'disabled nil))))
+
+(ert-deftest sprite-state-default-mappings-populated ()
+  "Verify `sprite-state-mappings' ships with default state variable mappings."
+  (should (equal (alist-get 'savehist-file sprite-state-mappings) "history.el"))
+  (should (equal (alist-get 'recentf-save-file sprite-state-mappings) "recentf.el"))
+  (should (equal (alist-get 'bookmark-default-file sprite-state-mappings) "bookmarks.el"))
+  (should (equal (alist-get 'magit-dash-prune-cache-dir sprite-state-mappings)
+                 "magit-dash-gh-prune/")))
 
 (provide 'test-sprite-state-defaults)
 ;;; test-sprite-state-defaults.el ends here

@@ -53,10 +53,38 @@ in configuration to the caller."
   "Opt-in state persistence for sprite instances."
   :group 'convenience)
 
-(defcustom sprite-state-mappings nil
+(defcustom sprite-state-mappings
+  '((agent-shell-queue-safe-save-directory . "agent-shell/backups/")
+    (agent-shell-queue-state-directory . "agent-shell/")
+    (auto-save-list-file-prefix . "auto-save-list/")
+    (bookmark-default-file . "bookmarks.el")
+    (code-review-db-database-file . "code-review/db.sqlite")
+    (code-review-log-file . "code-review/error.log")
+    (dape-default-breakpoints-file . "dape-breakpoints.el")
+    (denote-sync-cache-directory . "denote-sync/")
+    (eshell-history-file-name . "eshell")
+    (hitl-plan-directory . "hitl/")
+    (magit-dash-prune-cache-dir . "magit-dash-gh-prune/")
+    (magit-dash-review-directory . "diff-review/")
+    (mcpkit-stats-file . "mcpkit-stats.eld")
+    (org-id-locations-file . "org-id-locations.eld")
+    (orgx-bulk-directory . "orgx-bulk")
+    (pcache-directory . "pcache/")
+    (project-list-file . "projects.el")
+    (projectile-frecency-file . "projectile-frecency.eld")
+    (projectile-known-projects-file . "projectile-bookmarks.eld")
+    (recentf-save-file . "recentf.el")
+    (request-storage-directory . "request/")
+    (savehist-file . "history.el")
+    (shell-maker-root-path . "shell-maker/")
+    (stax-state-file . "stax/state.eld")
+    (tramp-persistency-file-name . "tramp.el")
+    (transient-history-file . "transient-history.el")
+    (transient-values-file . "transient-values.el")
+    (url-configuration-directory . "url/"))
   "Alist mapping state variable symbols to instance-scoped relative names.
 Call `sprite-state-configure' before the relevant packages initialize.
-No mappings are enabled by default; selecting one does not load its package."
+Applying a mapping does not load its package."
   :type '(alist :key-type symbol :value-type string)
   :group 'sprite-state)
 
