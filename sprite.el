@@ -118,7 +118,7 @@ only when running as root or under a symlinked `user-emacs-directory'."
 Unlike `sprite-state-path' the result is not scoped to host or instance,
 so it suits shared files such as the package quickstart."
   (file-name-as-directory
-   (file-name-concat user-emacs-directory sprite--conf-state-directory)))
+   (expand-file-name sprite--conf-state-directory user-emacs-directory)))
 
 ;;;###autoload
 (defun sprite-state-path (name)
