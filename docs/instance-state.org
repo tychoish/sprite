@@ -132,14 +132,24 @@ workers should not recursively maintain pools of their own.
 
 * Site Configuration
 
-Load every =.el= file in =~/.emacs.d/user/= in filename order:
+Load site configuration using the default discovery order:
 
 #+begin_src emacs-lisp
 (sprite-state-load-site-conf-from-directory)
 #+end_src
 
-Pass a directory to select another configuration directory, or require a single
-named configuration:
+With no argument, =sprite-state-load-site-conf-from-directory= runs the first
+matching rule:
+
+1. If =site.el= exists directly under =user-emacs-directory=, require only that
+   file (feature =site=).
+2. Otherwise, if =site.el= exists under =user/=, add =user/= to =load-path= and
+   require only that file (feature =site=).
+3. Otherwise, if =user/= exists, add =user/= to =load-path= and require every
+   =.el= feature in =user/= in lexicographic order.
+
+Pass a directory to select another configuration directory (applying rules 2
+and 3), or require a single named configuration:
 
 #+begin_src emacs-lisp
 (sprite-state-load-site-conf-from-directory "~/site-config")

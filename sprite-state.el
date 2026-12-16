@@ -38,19 +38,40 @@ not loaded again.  Missing files and errors in configuration are reported."
 
 ;;;###autoload
 (defun sprite-state-load-site-conf-from-directory (&optional directory)
-  "Require every .el configuration feature in DIRECTORY, in filename order.
-DIRECTORY defaults to user/ under `user-emacs-directory'.  Each file must
-provide the feature matching its basename.  Add DIRECTORY to `load-path'
-and skip already provided features.  Report missing directories and errors
-in configuration to the caller."
-  (let ((directory (expand-file-name
-                    (or directory (expand-file-name "user" user-emacs-directory)))))
-    (add-to-list 'load-path directory)
-    (seq-do (lambda (file)
-              (sprite-state-load-site-conf
-               :name (file-name-sans-extension (file-name-nondirectory file))
-               :directory directory))
-            (directory-files directory t "\\.el\\'"))))
+  "Load site configuration using the default discovery order or DIRECTORY.
+When DIRECTORY is nil, perform the first matching step:
+1. If `site.el' exists directly under `user-emacs-directory', require
+   feature `site' from it.
+2. Otherwise inspect `user/' under `user-emacs-directory': if `site.el'
+   exists there, add `user/' to `load-path' and require only feature
+   `site' from it.
+3. Otherwise, if `user/' exists, add it to `load-path' and require every
+   `.el' feature in `user/' in lexicographic order.
+
+Each loaded file must provide the feature matching its basename.
+When DIRECTORY is non-nil, apply rules 2 and 3 to DIRECTORY, signaling an
+error if DIRECTORY does not exist."
+  (let* ((explicit-p (not (null directory)))
+         (root-site (unless explicit-p
+                      (expand-file-name "site.el" user-emacs-directory)))
+         (target-dir (expand-file-name
+                      (or directory (expand-file-name "user" user-emacs-directory)))))
+    (cond
+     ((and root-site (file-exists-p root-site))
+      (require 'site (file-name-sans-extension root-site)))
+     ((not (file-directory-p target-dir))
+      (when explicit-p
+        (signal 'file-missing
+                (list "Opening directory" "No such file or directory" target-dir))))
+     ((file-exists-p (expand-file-name "site.el" target-dir))
+      (sprite-state-load-site-conf :name "site" :directory target-dir))
+     (t
+      (add-to-list 'load-path target-dir)
+      (seq-do (lambda (file)
+                (sprite-state-load-site-conf
+                 :name (file-name-sans-extension (file-name-nondirectory file))
+                 :directory target-dir))
+              (directory-files target-dir t "\\`[^.#].*\\.el\\'"))))))
 
 (defgroup sprite-state nil
   "Opt-in state persistence for sprite instances."

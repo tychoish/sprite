@@ -32,7 +32,7 @@
        (seq-do (lambda (feature)
                  (when (featurep feature)
                    (unload-feature feature t)))
-               '(sprite-site-alpha sprite-site-beta))
+               '(site sprite-site-alpha sprite-site-beta))
        (delete-directory user-emacs-directory t))))
 
 (ert-deftest sprite-state/site-conf-directory-default-and-require-once ()
@@ -67,6 +67,34 @@
     (sprite-state-load-site-conf :name "sprite-site-alpha" :directory "site")
     (should (equal sprite-state-site-conf-test-loaded '(sprite-site-alpha)))
     (should (member (expand-file-name "site") load-path))))
+
+(ert-deftest sprite-state/site-conf-root-site-precedence ()
+  (sprite-state-site-conf-test--with-directory
+    (with-temp-file "site.el"
+      (insert "(push 'root-site sprite-state-site-conf-test-loaded)\n(provide 'site)\n"))
+    (with-temp-file "user/site.el"
+      (insert "(push 'user-site sprite-state-site-conf-test-loaded)\n(provide 'site)\n"))
+    (should (eq (sprite-state-load-site-conf-from-directory) 'site))
+    (should (equal sprite-state-site-conf-test-loaded '(root-site)))
+    (should-not (member (expand-file-name "user") load-path))
+    (should-not (member (expand-file-name user-emacs-directory) load-path))))
+
+(ert-deftest sprite-state/site-conf-user-site-precedence ()
+  (sprite-state-site-conf-test--with-directory
+    (with-temp-file "user/site.el"
+      (insert "(push 'user-site sprite-state-site-conf-test-loaded)\n(provide 'site)\n"))
+    (should (eq (sprite-state-load-site-conf-from-directory) 'site))
+    (should (equal sprite-state-site-conf-test-loaded '(user-site)))
+    (should (member (expand-file-name "user") load-path))
+    ;; Calling again does not re-load `site' once provided.
+    (sprite-state-load-site-conf-from-directory)
+    (should (equal sprite-state-site-conf-test-loaded '(user-site)))))
+
+(ert-deftest sprite-state/site-conf-missing-default-user-dir-is-noop ()
+  (sprite-state-site-conf-test--with-directory
+    (delete-directory "user" t)
+    (should-not (sprite-state-load-site-conf-from-directory))
+    (should-not sprite-state-site-conf-test-loaded)))
 
 (ert-deftest sprite-state/site-conf-errors-are-visible ()
   (sprite-state-site-conf-test--with-directory
