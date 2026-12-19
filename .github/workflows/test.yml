@@ -17,6 +17,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+    env:
+      ELISP_CI_ELPAISH: "true"
     strategy:
       fail-fast: false
       matrix:
@@ -30,9 +32,15 @@ jobs:
 
       - name: Lint Source Code
         uses: tychoish/elisp-ci/lint@v0.1.0
+        with:
+          elpaish: true
+          dependencies: "logx"
 
       - name: Run Tests
         uses: tychoish/elisp-ci@v0.1.0
+        with:
+          elpaish: true
+          dependencies: "logx"
 
   # Each client runs its unit, integration, and timeout tests against every
   # supported Emacs version. The Go suite also exercises the CLI.
