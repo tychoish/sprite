@@ -91,5 +91,16 @@
     (cl-letf (((symbol-function 'sprite-batch-startup)
                (lambda (&rest _) (ert-fail "Unexpected startup"))))
       (should-not (sprite-state-reload)))))
+(ert-deftest sprite/reload-respects-conditionals ()
+  "`:mode' entries whose `:when'/`:unless' fail are not scheduled for recovery."
+  (let ((sprite-startup-operations '((:mode sprite-test-reload-mode :when (lambda () nil))
+                                     (:mode sprite-test-broken-mode :unless (lambda () t))))
+        (sprite-test-reload-mode nil)
+        (sprite-test-broken-mode nil)
+        (sprite-state-reload-hook nil))
+    (cl-letf (((symbol-function 'sprite-batch-startup)
+               (lambda (&rest _) (ert-fail "Unexpected startup"))))
+      (should-not (sprite-state-reload)))))
+
 (provide 'test-sprite-reload)
 ;;; test-sprite-reload.el ends here

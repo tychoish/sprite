@@ -763,5 +763,97 @@
       (funcall (cdr form-entry))
       (should (equal sprite-test--entry-calls '(form-ran nilary))))))
 
+(defvar sprite-test--cond-var nil)
+(defvar sprite-test--cond-flag nil)
+
+(ert-deftest sprite-batch/entry-when-and-unless ()
+  "`:when' and `:unless' filter `:op', `:form', and `:mode' entries per item."
+  (let ((noninteractive t)
+        (sprite-test--cond-flag nil)
+        (sprite-test--entry-calls nil)
+        (flag nil))
+    (cl-letf (((symbol-function 'sprite-test--cond-op)
+               (lambda () (push 'op sprite-test--entry-calls)))
+              ((symbol-function 'sprite-test--cond-mode)
+               (lambda (_) (push 'mode sprite-test--entry-calls)))
+              ((symbol-function 'sprite-test--enable-flag)
+               (lambda () (setq flag t sprite-test--cond-flag t)
+                 (push 'enable sprite-test--entry-calls))))
+      (sprite-run-batch
+       :args '(1)
+       :ops `((:op sprite-test--cond-op :when ,(lambda () nil))
+              (:op sprite-test--cond-op :unless ,(lambda () t))
+              (:op sprite-test--enable-flag)
+              ;; Evaluated at item execution time, after previous item ran:
+              (:form (push 'form-ran sprite-test--entry-calls)
+               :name "after-enable" :when ,(lambda () flag))
+              (:mode sprite-test--cond-mode :when ,(lambda () flag))
+              (:mode sprite-test--cond-mode :unless ,(lambda () flag))
+              (:form (push 'form-nil sprite-test--entry-calls)
+               :name "explicit-nil" :when nil)
+              (:form (push 'form-unless-nil sprite-test--entry-calls)
+               :name "unless-nil" :unless nil)))
+      (should (equal (nreverse sprite-test--entry-calls)
+                     '(enable form-ran mode form-unless-nil))))))
+
+(ert-deftest sprite-batch/entry-conditional-with-form-and-symbol-pred ()
+  "`:when' and `:unless' accept Lisp forms as well as predicate functions."
+  (let ((noninteractive t)
+        (sprite-test--cond-var t)
+        (sprite-test--entry-calls nil))
+    (cl-letf (((symbol-function 'sprite-test--always-false) (lambda () nil)))
+      (sprite-run-batch
+       :ops '((:form (push 'form-expr sprite-test--entry-calls) :name "expr"
+               :when (and sprite-test--cond-var (not (sprite-test--always-false))))
+              (:form (push 'var-sym sprite-test--entry-calls) :name "sym"
+               :when sprite-test--cond-var)
+              (:form (push 'skipped-fn sprite-test--entry-calls) :name "fn"
+               :when sprite-test--always-false)
+              (:form (push 'unless-expr sprite-test--entry-calls) :name "unless-expr"
+               :unless (not sprite-test--cond-var))))
+      (should (equal (nreverse sprite-test--entry-calls)
+                     '(form-expr var-sym unless-expr))))))
+
+(ert-deftest sprite-batch/entry-conditional-errors-are-isolated ()
+  "An error in `:when' or `:unless' is logged and does not abort the batch."
+  (let ((noninteractive t)
+        (sprite-test--entry-calls nil)
+        (messages nil))
+    (cl-letf (((symbol-function 'message)
+               (lambda (fmt &rest args) (push (apply #'format fmt args) messages))))
+      (sprite-run-batch
+       :ops `((:form (push 'never sprite-test--entry-calls) :name "bad-cond"
+               :when ,(lambda () (error "cond boom")))
+              (:form (push 'after sprite-test--entry-calls) :name "survivor")))
+      (should (equal sprite-test--entry-calls '(after)))
+      (should (seq-some (lambda (m) (string-match-p "bad-cond.*cond boom" m)) messages)))))
+
+(ert-deftest sprite-batch/run-batch-level-when-and-unless ()
+  "Batch-level `:when' and `:unless' skip the entire batch and `:on-done'."
+  (let ((noninteractive t)
+        (ran nil)
+        (done nil))
+    (should (eq (sprite-run-batch
+                 :ops (list (lambda () (setq ran t)))
+                 :on-done (lambda () (setq done t))
+                 :when nil)
+                #'ignore))
+    (should-not ran)
+    (should-not done)
+    (should (eq (sprite-run-batch
+                 :ops (list (lambda () (setq ran t)))
+                 :on-done (lambda () (setq done t))
+                 :unless (lambda () t))
+                #'ignore))
+    (should-not ran)
+    (should-not done)
+    (sprite-run-batch
+     :ops (list (lambda () (setq ran t)))
+     :on-done (lambda () (setq done t))
+     :when (lambda () t)
+     :unless nil)
+    (should ran)
+    (should done)))
+
 (provide 'test-sprite-batch)
 ;;; test-sprite-batch.el ends here

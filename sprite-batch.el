@@ -72,16 +72,44 @@ If FRAME is non-nil and live, BODY executes with FRAME selected."
                   (with-current-buffer (get-buffer-create ,buf-sym) ,@body))
                  (t ,@body)))))))
 
+(defun sprite-batch--condition-met-p (plist)
+  "Return non-nil when PLIST satisfies its `:when' and `:unless' conditions.
+When `:when' is present, its predicate or form must evaluate non-nil.
+When `:unless' is present, its predicate or form must evaluate nil."
+  (let ((has-when (plist-member plist :when))
+        (has-unless (plist-member plist :unless)))
+    (and (or (null has-when)
+             (sprite-batch--eval-condition (cadr has-when)))
+         (or (null has-unless)
+             (not (sprite-batch--eval-condition (cadr has-unless)))))))
+
+(defun sprite-batch--eval-condition (condition)
+  "Evaluate CONDITION, either a zero-argument function or a Lisp form."
+  (if (functionp condition)
+      (funcall condition)
+    (eval condition t)))
+
 (defun sprite-batch--startup-mode (entry)
-  "Return the mode named by ENTRY, or signal a user error."
-  (unless (and (consp (cdr entry)) (null (cddr entry))
-               (symbolp (cadr entry)) (cadr entry) (not (keywordp (cadr entry))))
-    (user-error "Startup mode entry must contain exactly one mode symbol: %S" entry))
-  (cadr entry))
+  "Return the mode named by ENTRY, or signal a user error.
+ENTRY is `(:mode MODE [PLIST...])' where optional PLIST keys are in
+`sprite-batch--entry-keys' for `:mode'."
+  (let ((tail (cddr entry))
+        (allowed (map-elt sprite-batch--entry-keys :mode)))
+    (unless (and (consp (cdr entry))
+                 (symbolp (cadr entry)) (cadr entry) (not (keywordp (cadr entry)))
+                 (or (null tail)
+                     (and (proper-list-p tail)
+                          (cl-evenp (length tail))
+                          (keywordp (car tail))
+                          (seq-every-p (lambda (pair) (memq (car pair) allowed))
+                                       (seq-partition tail 2)))))
+      (user-error "Startup mode entry must contain exactly one mode symbol: %S" entry))
+    (cadr entry)))
 
 (defconst sprite-batch--entry-keys
-  '((:op :args :name :interactive-only)
-    (:form :name :interactive-only))
+  '((:op :args :name :interactive-only :when :unless)
+    (:form :name :interactive-only :when :unless)
+    (:mode :interactive-only :when :unless))
   "Keys each keyword-headed operation entry may use, by operation type.")
 
 (defun sprite-batch--entry-label (entry)
@@ -138,23 +166,31 @@ KIND is `:op' or `:form', or inferred from ENTRY."
 
 (defun sprite-batch--resolve-entry (entry args)
   "Return (LABEL . THUNK) for operation ENTRY, with batch ARGS.
-ENTRY is a function, (:mode MODE),
-\(:op FN [:args ARGS] [:name LABEL] [:interactive-only BOOL]) or
-\(:form FORM :name LABEL [:interactive-only BOOL]), where a `:form' entry
-must be named (plist keys may appear in any order).  `:op' passes only its
-own `:args' (none by default), never the batch ARGS; `:form' is evaluated
-with lexical binding.  When `:interactive-only' is non-nil and
-`noninteractive' is non-nil, THUNK is `ignore' so the entry is a no-op
-in batch sessions."
+ENTRY is a function, (:mode MODE [PLIST...]),
+\(:op FN [:args ARGS] [:name LABEL] [COND-PLIST...]) or
+\(:form FORM :name LABEL [COND-PLIST...]), where a `:form' entry must be
+named and optional keys include `:interactive-only', `:when', and
+`:unless' (in any order).  `:op' passes only its own `:args' (none by
+default), never batch ARGS; `:form' is evaluated with lexical binding.
+When `:interactive-only' is non-nil in a `noninteractive' session, or
+when `:when' evaluates nil or `:unless' evaluates non-nil, THUNK is
+`ignore' so the entry is a no-op."
   (cond
    ((and (consp entry) (eq (car entry) :mode))
-    (let ((mode (sprite-batch--startup-mode entry)))
-      (cons mode (sprite-batch--function-thunk mode args))))
+    (let* ((mode (sprite-batch--startup-mode entry))
+           (tail (cddr entry))
+           (skip-p (or (and noninteractive (plist-get tail :interactive-only))
+                       (not (sprite-batch--condition-met-p tail)))))
+      (cons mode
+            (if skip-p
+                #'ignore
+              (sprite-batch--function-thunk mode args)))))
    ((and (consp entry) (keywordp (car entry)))
     (let ((kind (sprite-batch--entry-kind entry)))
       (sprite-batch--validate-entry entry kind)
       (let ((label (plist-get entry :name))
-            (skip-p (and noninteractive (plist-get entry :interactive-only))))
+            (skip-p (or (and noninteractive (plist-get entry :interactive-only))
+                        (not (sprite-batch--condition-met-p entry)))))
         (pcase kind
           (:op (let ((fn (plist-get entry :op))
                      (own-args (plist-get entry :args)))
@@ -187,7 +223,9 @@ log operation duration with LOG-PREFIX if it exceeds `sprite-slow-op-threshold'.
 ;;;###autoload
 (cl-defun sprite-run-batch (&key operations ops (delay 0.1) run-after initial-delay
                                  args arglist on-done frame buffer (log-prefix "[run]")
-                                 name interactive-only)
+                                 name interactive-only
+                                 ((:when when-cond) nil when-supplied)
+                                 ((:unless unless-cond) nil unless-supplied))
   "Run OPERATIONS in order, yielding between each in interactive sessions.
 OPERATIONS (or OPS) may be a list of functions, a vector, a generator
 iterator, a gen stream, a single function, or a symbol whose value is
@@ -216,10 +254,17 @@ Supported keyword arguments:
     Human-readable batch identifier for status display and cancel menus.
   :interactive-only BOOL
     When non-nil, skip execution in `noninteractive' (batch) sessions.
+  :when COND
+    Predicate function or form; skip the entire batch unless non-nil.
+  :unless COND
+    Predicate function or form; skip the entire batch when non-nil.
 
 In noninteractive (batch) sessions, runs all operations synchronously
-unless `:interactive-only' is non-nil.  Return a cancellation function."
-  (if (and interactive-only noninteractive)
+unless `:interactive-only' is non-nil or `:when'/`:unless' skips it.
+Return a cancellation function."
+  (if (or (and interactive-only noninteractive)
+          (and when-supplied (not (sprite-batch--eval-condition when-cond)))
+          (and unless-supplied (sprite-batch--eval-condition unless-cond)))
       #'ignore
     (let* ((source (or operations ops))
            (items (cond ((and (symbolp source) (boundp source)
@@ -333,12 +378,20 @@ when recovery completes, including when no modes needed recovery."
   (let (inactive)
     (seq-do (lambda (entry)
               (when (and (consp entry) (eq (car entry) :mode))
-                (unless (and (consp (cdr entry)) (null (cddr entry))
-                             (symbolp (cadr entry)) (cadr entry)
-                             (not (keywordp (cadr entry)))
-                             (default-boundp (cadr entry))
-                             (default-value (cadr entry)))
-                  (push entry inactive))))
+                (let ((tail (cddr entry)))
+                  (unless (and (consp (cdr entry))
+                               (or (null tail) (keywordp (car tail)))
+                               (symbolp (cadr entry)) (cadr entry)
+                               (not (keywordp (cadr entry)))
+                               (default-boundp (cadr entry))
+                               (default-value (cadr entry)))
+                    (when (or (null tail)
+                              (not (or (and noninteractive
+                                            (plist-get tail :interactive-only))
+                                       (not (condition-case nil
+                                                (sprite-batch--condition-met-p tail)
+                                              (error t))))))
+                      (push entry inactive))))))
             sprite-startup-operations)
     (if inactive
         (sprite-batch-startup (nreverse inactive) :name "mode recovery"
@@ -351,7 +404,7 @@ when recovery completes, including when no modes needed recovery."
   "Run startup OPERATIONS yielding between each in interactive sessions.
 OPERATIONS defaults to `sprite-startup-operations'.
 Supported ARGS keyword arguments include :delay, :run-after, :on-done, :frame,
-:buffer, :name, and :interactive-only.
+:buffer, :name, :interactive-only, :when, and :unless.
 Specialized case of `sprite-run-batch' with default args `(1)' and log
 prefix \"[startup]\"."
   (let* ((has-ops (not (or (null operations) (keywordp operations))))

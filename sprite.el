@@ -190,14 +190,18 @@ If FULL-NAME is nil, returns path under the sprite root."
 Each entry is one of:
   FUNCTION                      called with no arguments if nilary,
                                 otherwise with the startup argument (1)
-  (:mode SYMBOL)                enable a global mode
-  (:op FN [:args LIST] [:name STRING])
+  (:mode SYMBOL [PLIST...])     enable a global mode
+  (:op FN [:args LIST] [:name STRING] [:interactive-only BOOL]
+       [:when COND] [:unless COND])
                                 call FN with only :args (none by default)
-  (:form FORM :name STRING)     evaluate FORM with lexical binding;
+  (:form FORM :name STRING [:interactive-only BOOL]
+         [:when COND] [:unless COND])
+                                evaluate FORM with lexical binding;
                                 :name is required for error reports
-Mode entries are also audited by `sprite-state-reload'."
+Mode entries also accept `:interactive-only', `:when', and `:unless'
+and are audited by `sprite-state-reload'."
   :type '(repeat (choice function
-                         (list (const :mode) symbol)
+                         (cons (const :mode) (cons symbol sexp))
                          (plist :tag "Operation" :key-type symbol :value-type sexp)))
   :group 'sprite)
 
