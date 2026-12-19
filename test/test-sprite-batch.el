@@ -27,13 +27,42 @@
           (autoload 'sprite-test--timed-autoload file)
           (sprite-batch--execute-operation 'sprite-test--timed-autoload)
           (should (= 1 (length received)))
-          (let ((ev (car received)))
+          (let* ((ev (car received))
+                 (data (plist-get ev :data)))
             (should (string-match-p "sprite-test--timed-autoload in "
                                     (plist-get ev :msg)))
-            (should (>= (plist-get (plist-get ev :data) :duration_s) 0.15))))
+            (should (>= (plist-get data :duration_s) 0.15))
+            (should (eq (plist-get data :kind) 'fn))
+            (should (eq (plist-get data :target) 'sprite-test--timed-autoload))
+            (should (eq (plist-get data :autoload) t))
+            (should-not (plist-get data :skipped))
+            (should-not (plist-get data :cause))))
       (logx-unregister-subscriber 'sprite-batch-test-sub)
       (fmakunbound 'sprite-test--timed-autoload)
       (delete-file file))))
+
+(ert-deftest sprite-batch/timing-includes-batch-cause-metadata ()
+  "`sprite-run-batch' attaches batch name, step index, kind, and prefix to `logx-time'."
+  (let ((logx-category-levels '((sprite . debug)))
+        (noninteractive t)
+        (received nil))
+    (logx-register-subscriber 'sprite-batch-cause-sub (lambda (ev) (push ev received)))
+    (unwind-protect
+        (progn
+          (sprite-run-batch
+           :name "boot-phase"
+           :log-prefix "[startup]"
+           :operations '((:op ignore :name "noop-step")))
+          (should (= 1 (length received)))
+          (let ((data (plist-get (car received) :data)))
+            (should (equal (plist-get data :batch) "boot-phase"))
+            (should (equal (plist-get data :step) 0))
+            (should (equal (plist-get data :total) 1))
+            (should (eq (plist-get data :kind) 'op))
+            (should (eq (plist-get data :target) 'ignore))
+            (should-not (plist-get data :cause))
+            (should (equal (plist-get data :prefix) "[startup]"))))
+      (logx-unregister-subscriber 'sprite-batch-cause-sub))))
 
 (ert-deftest sprite-batch/run-args-batch-sync ()
   "sprite-run-batch executes operations with :args in batch mode."
@@ -685,23 +714,32 @@
       (should-not sprite-batch--saved-gc))))
 
 (ert-deftest sprite-batch/startup-report-timing-messages ()
-  "The report logs init, user and wall times tagged with the instance name."
-  (let ((messages nil)
+  "The report emits a `logx' notice event with instance and startup durations."
+  (let ((received nil)
         (before-init-time (current-time))
         (after-init-time (time-add (current-time) 1))
         (sprite-startup-complete-time (time-add (current-time) 2))
         (sprite-startup-end-to-end-time nil)
         (sprite-batch--saved-gc nil)
-        (sprite-instance-id "test-daemon"))
-    (cl-letf (((symbol-function 'message)
-               (lambda (fmt &rest args) (push (apply #'format fmt args) messages))))
-      (sprite-startup-report-timing)
-      (let ((msgs (nreverse messages)))
-        (should (= (length msgs) 3))
-        (should (string-match-p "<test-daemon> init time" (nth 0 msgs)))
-        (should (string-match-p "<test-daemon> user time" (nth 1 msgs)))
-        (should (string-match-p "<test-daemon> wall time" (nth 2 msgs)))
-        (should sprite-startup-end-to-end-time)))))
+        (sprite-instance-id "test-daemon")
+        (logx-default-level 'info))
+    (logx-register-subscriber 'sprite-report-sub (lambda (ev) (push ev received)))
+    (unwind-protect
+        (progn
+          (sprite-startup-report-timing)
+          (should (= (length received) 1))
+          (let* ((ev (car received))
+                 (data (plist-get ev :data)))
+            (should (eq (plist-get ev :cat) 'sprite))
+            (should (eq (plist-get ev :lvl) 'notice))
+            (should (string-match-p "<test-daemon> startup init=" (plist-get ev :msg)))
+            (should (equal (plist-get data :instance) "test-daemon"))
+            (should (eq (plist-get data :cause) 'startup-complete))
+            (should (numberp (plist-get data :init_s)))
+            (should (numberp (plist-get data :user_s)))
+            (should (numberp (plist-get data :wall_s)))
+            (should sprite-startup-end-to-end-time)))
+      (logx-unregister-subscriber 'sprite-report-sub))))
 
 (ert-deftest sprite-batch/run-interactive-only-skips-when-noninteractive ()
   "`sprite-run-batch' with `:interactive-only' skips batch sessions and runs interactively."

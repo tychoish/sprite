@@ -206,19 +206,63 @@ when `:when' evaluates nil or `:unless' evaluates non-nil, THUNK is
                            (lambda () (eval form t))))))))))
    (t (cons entry (sprite-batch--function-thunk entry args)))))
 
+(defvar sprite-batch--current-batch nil
+  "Dynamic plist describing the active `sprite-run-batch' context.")
+
+(defun sprite-batch--entry-metadata (entry resolved)
+  "Return cause metadata plist for ENTRY and RESOLVED `(LABEL . THUNK)'."
+  (let* ((kind (cond
+                ((and (consp entry) (eq (car entry) :mode)) 'mode)
+                ((and (consp entry) (keywordp (car entry)))
+                 (pcase (sprite-batch--entry-kind entry)
+                   (:op 'op)
+                   (:form 'form)
+                   (_ 'entry)))
+                (t 'fn)))
+         (target (cond
+                  ((and (consp entry) (eq (car entry) :mode))
+                   (sprite-batch--startup-mode entry))
+                  ((and (consp entry) (keywordp (car entry)))
+                   (or (plist-get entry :op) (car resolved)))
+                  (t entry)))
+         (autoload-p (and (symbolp target)
+                          (fboundp target)
+                          (autoloadp (symbol-function target))
+                          t))
+         (skipped-p (and (eq (cdr resolved) #'ignore) t)))
+    (list :kind kind
+          :target (if (symbolp target) target (format "%s" (car resolved)))
+          :autoload autoload-p
+          :skipped skipped-p)))
+
 (defun sprite-batch--execute-operation (fn &optional args frame buffer log-prefix)
   "Run operation FN with ARGS in FRAME and BUFFER context, reporting errors.
 FN is anything `sprite-batch--resolve-entry' accepts.
 Emits `logx-time' telemetry under category `sprite' at `:debug' level
-with LOG-PREFIX and the resolved operation label."
-  (let ((label (sprite-batch--entry-label fn)))
+with LOG-PREFIX, the resolved operation label, and cause metadata."
+  (let ((label (sprite-batch--entry-label fn))
+        (prefix (or log-prefix "[run]")))
     (condition-case err
         (sprite-batch--with-context frame buffer
-          (let ((resolved (sprite-batch--resolve-entry fn args)))
+          (let* ((resolved (sprite-batch--resolve-entry fn args))
+                 (meta (sprite-batch--entry-metadata fn resolved))
+                 (ctx sprite-batch--current-batch))
             (setq label (car resolved))
             (logx-time (:cat 'sprite
                         :level :debug
-                        :msg (format "%s %s" (or log-prefix "[run]") label))
+                        :msg (format "%s %s" prefix label)
+                        :op label
+                        :kind (plist-get meta :kind)
+                        :target (plist-get meta :target)
+                        :prefix prefix
+                        :batch (plist-get ctx :batch)
+                        :batch_id (plist-get ctx :batch_id)
+                        :step (plist-get ctx :step)
+                        :total (plist-get ctx :total)
+                        :autoload (plist-get meta :autoload)
+                        :skipped (plist-get meta :skipped)
+                        :frame (and frame (format "%s" frame))
+                        :buffer (and buffer (format "%s" buffer)))
               (funcall (cdr resolved)))))
       (error (message "[sprite] sprite-run-batch operation %S failed: %s"
                       label (error-message-string err))))))
@@ -288,9 +332,14 @@ Return a cancellation function."
            (delay-sec (or delay 0.1))
            (fn-args (ensure-list (or args arglist))))
       (if (or noninteractive (eq total 0))
-          (let (next)
+          (let ((step-idx 0)
+                next)
             (while (setq next (funcall next-fn))
-              (sprite-batch--execute-operation (cdr next) fn-args frame buffer log-prefix))
+              (let ((sprite-batch--current-batch
+                     (list :batch name :step step-idx :total total)))
+                (sprite-batch--execute-operation
+                 (cdr next) fn-args frame buffer log-prefix))
+              (cl-incf step-idx))
             (when on-done (funcall on-done))
             #'ignore)
         (let* ((batch-id (cl-incf sprite-batch--id-counter))
@@ -345,8 +394,13 @@ Return a cancellation function."
                             ;; C-g during an operation cancels the batch instead
                             ;; of leaving it registered but never rescheduled.
                             (condition-case nil
-                                (sprite-batch--execute-operation
-                                 (cdr next) fn-args frame buffer log-prefix)
+                                (let ((sprite-batch--current-batch
+                                       (list :batch (sprite-batch-handle-name handle)
+                                             :batch_id (sprite-batch-handle-id handle)
+                                             :step (sprite-batch-handle-current handle)
+                                             :total (sprite-batch-handle-total handle))))
+                                  (sprite-batch--execute-operation
+                                   (cdr next) fn-args frame buffer log-prefix))
                               (quit (funcall finish 'cancelled
                                              "interrupted by quit during an operation")))
                             (cl-incf (sprite-batch-handle-current handle))
@@ -484,18 +538,28 @@ Add to `emacs-startup-hook' to measure time spent in user init."
 
 ;;;###autoload
 (defun sprite-startup-report-timing ()
-  "Restore startup GC settings and log init, user, and wall startup times."
+  "Restore GC settings and log init, user, and wall startup times via `logx'."
   (sprite-batch--restore-gc)
-  (let ((inhibit-message t)
-        (id (sprite-instance-name))
-        (wall (setq sprite-startup-end-to-end-time
-                    (or sprite-startup-end-to-end-time (time-since before-init-time)))))
-    (message "[emacs]: <%s> init time %s" id
-             (float-time (time-subtract after-init-time before-init-time)))
-    (when sprite-startup-complete-time
-      (message "[emacs]: <%s> user time %s" id
-               (float-time (time-subtract sprite-startup-complete-time before-init-time))))
-    (message "[emacs]: <%s> wall time %s" id (float-time wall))))
+  (let* ((id (sprite-instance-name))
+         (init-s (when (and after-init-time before-init-time)
+                   (float-time (time-subtract after-init-time before-init-time))))
+         (user-s (when (and sprite-startup-complete-time before-init-time)
+                   (float-time (time-subtract sprite-startup-complete-time before-init-time))))
+         (wall (setq sprite-startup-end-to-end-time
+                     (or sprite-startup-end-to-end-time
+                         (when before-init-time (time-since before-init-time)))))
+         (wall-s (when wall (float-time wall))))
+    (logx-notice :cat 'sprite
+                 :msg (format "<%s> startup init=%s%s wall=%s"
+                              id
+                              (if init-s (format "%.3fs" init-s) "n/a")
+                              (if user-s (format " user=%.3fs" user-s) "")
+                              (if wall-s (format "%.3fs" wall-s) "n/a"))
+                 :cause 'startup-complete
+                 :instance id
+                 :init_s init-s
+                 :user_s user-s
+                 :wall_s wall-s)))
 
 ;;;###autoload
 (defun sprite-startup-run (&rest args)
