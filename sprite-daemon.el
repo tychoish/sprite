@@ -66,7 +66,7 @@ Full entries are live when not decommissioned."
 ;;;; Struct and registry
 
 (cl-defstruct (sprite (:constructor sprite--make) (:copier nil))
-  "Registry entry for a managed sprite daemon."
+  "Registry entry for a managed sprite daemon or discovered Emacs instance."
   name
   idx
   parent
@@ -77,7 +77,11 @@ Full entries are live when not decommissioned."
   start-time
   last-contact
   running-status
-  startup)  ; nil | 'sync | 'idle — non-nil marks a declared definition
+  startup       ; nil | 'sync | 'idle — non-nil marks a declared definition
+  origin        ; nil (managed) | 'self | 'external-daemon | 'external-process | 'other-sprite
+  command-line  ; process command line string when discovered from OS
+  server-type   ; nil | 'tcp | 'socket
+  server-file)  ; socket or server-auth file path when discovered
 
 (defvar sprite--registry (make-hash-table :test #'equal)
   "In-memory registry mapping full-name strings to `sprite' structs.")
@@ -203,6 +207,272 @@ Adds discovered sprite not in the registry.  Does not remove entries."
               (sprite--registry-put (sprite--make-from-state-dir name))))
           (sprite--discover-state-dirs)))
 
+;;;; System-wide Emacs instance discovery
+
+(defun sprite--parse-emacs-args (args)
+  "Parse Emacs command-line ARGS string into an instance metadata plist.
+Returns `(:daemon-name NAME :daemon-p BOOL :instance-id ID :batch-p BOOL)'."
+  (let ((s (or args ""))
+        daemon-name daemon-p instance-id batch-p)
+    (when (string-match-p "\\(?:\\`\\|[ \t]\\)--batch\\(?:[ \t]\\|\\'\\)" s)
+      (setq batch-p t))
+    (cond
+     ((string-match "--\\(?:bg-\\|fg-\\)?daemon=\\([^ \t]+\\)" s)
+      (setq daemon-p t
+            daemon-name (match-string 1 s)))
+     ((string-match-p "\\(?:\\`\\|[ \t]\\)--\\(?:bg-\\|fg-\\)?daemon\\(?:[ \t]\\|\\'\\)" s)
+      (setq daemon-p t
+            daemon-name "server")))
+    (when (string-match "--id\\(?:=\\|[ \t]+\\)\\([^ \t]+\\)" s)
+      (setq instance-id (match-string 1 s)))
+    (list :daemon-name daemon-name
+          :daemon-p daemon-p
+          :instance-id instance-id
+          :batch-p batch-p)))
+
+(defun sprite--list-emacs-processes ()
+  "Return plists describing running non-batch Emacs processes for this user.
+Uses built-in `list-system-processes' and `process-attributes' without
+shelling out to external binaries."
+  (let ((me (user-login-name))
+        result)
+    (dolist (pid (list-system-processes))
+      (when-let* ((attrs (process-attributes pid))
+                  (comm (alist-get 'comm attrs))
+                  ((string-match-p "\\`emacs\\(?:-\\|\\.\\|\\'\\)" comm))
+                  (owner (alist-get 'user attrs))
+                  ((or (null owner) (equal owner me))))
+        (let* ((args (or (alist-get 'args attrs) ""))
+               (parsed (sprite--parse-emacs-args args))
+               (etime (alist-get 'etime attrs))
+               (start (when etime (time-subtract (current-time) etime))))
+          (unless (plist-get parsed :batch-p)
+            (push (list :pid pid
+                        :name (or (plist-get parsed :daemon-name)
+                                  (plist-get parsed :instance-id))
+                        :daemon-p (plist-get parsed :daemon-p)
+                        :args args
+                        :start-time start)
+                  result)))))
+    (nreverse result)))
+
+(defun sprite--discover-server-endpoints ()
+  "Discover Emacs server sockets and TCP auth files on this host.
+Returns a list of plists `(:name :server-type :server-file :live)'."
+  (let ((auth-dir (or (bound-and-true-p server-auth-dir)
+                      (locate-user-emacs-file "server")))
+        (sock-dir (or (bound-and-true-p server-socket-dir)
+                      (expand-file-name (format "emacs%d" (user-uid))
+                                        (or (getenv "XDG_RUNTIME_DIR")
+                                            temporary-file-directory))))
+        endpoints)
+    (when (and auth-dir (file-directory-p auth-dir))
+      (dolist (file (directory-files auth-dir t directory-files-no-dot-files-regexp))
+        (when (file-regular-p file)
+          (push (list :name (file-name-nondirectory file)
+                      :server-type 'tcp
+                      :server-file file
+                      :live (not (sprite--server-file-refused-p file)))
+                endpoints))))
+    (when (and sock-dir (file-directory-p sock-dir))
+      (dolist (file (directory-files sock-dir t directory-files-no-dot-files-regexp))
+        (when (eq 'socket (file-attribute-type (file-attributes file)))
+          (push (list :name (file-name-nondirectory file)
+                      :server-type 'socket
+                      :server-file file
+                      :live t)
+                endpoints))))
+    (nreverse endpoints)))
+
+(defun sprite--discover-other-state-dirs ()
+  "Discover sprite state directories belonging to other parent daemons.
+Scans sibling `*-sprite' directories under `sprite-state-root'.
+Returns plists `(:name :parent :idx :unique-name :state-dir :decommissioned)'."
+  (let* ((root (sprite-state-root))
+         (own-dir (file-name-as-directory (expand-file-name (sprite-state-directory))))
+         (host (car (sprite-conf-host-and-instance)))
+         (prefix (concat host "-"))
+         result)
+    (when (file-directory-p root)
+      (dolist (dir (directory-files root t directory-files-no-dot-files-regexp))
+        (let ((base (file-name-nondirectory dir))
+              (dir-slash (file-name-as-directory (expand-file-name dir))))
+          (when (and (file-directory-p dir)
+                     (not (equal dir-slash own-dir))
+                     (string-prefix-p prefix base)
+                     (string-match-p "-sprite\\(?:-.*\\)?\\'" base))
+            (dolist (child (directory-files dir nil nil t))
+              (when-let* ((parts (sprite--parse-full-name child)))
+                (let ((cdir (file-name-concat dir-slash child)))
+                  (push (list :name child
+                              :parent (nth 0 parts)
+                              :idx (nth 1 parts)
+                              :unique-name (nth 2 parts)
+                              :state-dir cdir
+                              :decommissioned
+                              (file-exists-p
+                               (file-name-concat cdir "DECOMMISSIONED")))
+                        result))))))))
+    (nreverse result)))
+
+(defun sprite--merge-process-and-endpoint (s proc ep)
+  "Enrich sprite struct S with process PLIST PROC and server endpoint EP."
+  (when proc
+    (unless (sprite-pid s)
+      (setf (sprite-pid s) (plist-get proc :pid)))
+    (unless (sprite-start-time s)
+      (setf (sprite-start-time s) (plist-get proc :start-time)))
+    (unless (sprite-command-line s)
+      (setf (sprite-command-line s) (plist-get proc :args)))
+    (when (and (null (sprite-running-status s))
+               (plist-get proc :pid))
+      (setf (sprite-running-status s) 'running)))
+  (when ep
+    (unless (sprite-server-type s)
+      (setf (sprite-server-type s) (plist-get ep :server-type)))
+    (unless (sprite-server-file s)
+      (setf (sprite-server-file s) (plist-get ep :server-file)))
+    (when (null (sprite-running-status s))
+      (setf (sprite-running-status s)
+            (if (plist-get ep :live) 'running 'dead))))
+  s)
+
+(defun sprite-discover-all-instances (&optional include-decommissioned)
+  "Return `sprite' structs for all Emacs instances visible on this system.
+Includes the current instance (`origin' `'self'), this instance's managed
+sprites (`origin' nil), other daemons' sprites (`origin' `'other-sprite'),
+external Emacs daemons (`origin' `'external-daemon'), and standalone
+external Emacs processes (`origin' `'external-process').
+Does not mutate `sprite--registry'.  When INCLUDE-DECOMMISSIONED is
+non-nil, include decommissioned sprites for this and other daemons."
+  (sprite--discover-and-sync-registry)
+  (let* ((self-name (sprite-instance-name))
+         (self-pid (emacs-pid))
+         (procs (sprite--list-emacs-processes))
+         (endpoints (sprite--discover-server-endpoints))
+         (other-dirs (sprite--discover-other-state-dirs))
+         (proc-by-name (make-hash-table :test #'equal))
+         (proc-by-pid (make-hash-table :test #'eql))
+         (ep-by-name (make-hash-table :test #'equal))
+         (seen (make-hash-table :test #'equal))
+         (entries nil))
+    (dolist (p procs)
+      (setf (map-elt proc-by-pid (plist-get p :pid)) p)
+      (when-let* ((pname (plist-get p :name)))
+        (unless (map-elt proc-by-name pname)
+          (setf (map-elt proc-by-name pname) p))))
+    (dolist (ep endpoints)
+      (let ((ename (plist-get ep :name)))
+        (when (or (not (map-elt ep-by-name ename))
+                  (plist-get ep :live))
+          (setf (map-elt ep-by-name ename) ep))))
+    ;; 1. Current instance ('self).
+    (let* ((self-proc (or (map-elt proc-by-pid self-pid)
+                          (map-elt proc-by-name self-name)))
+           (self-ep (map-elt ep-by-name self-name))
+           (self-entry (sprite--make
+                        :name self-name
+                        :idx nil
+                        :parent nil
+                        :unique-name self-name
+                        :pid self-pid
+                        :start-time (and (boundp 'before-init-time) before-init-time)
+                        :running-status 'running
+                        :origin 'self)))
+      (sprite--merge-process-and-endpoint self-entry self-proc self-ep)
+      (setf (map-elt seen self-name) t)
+      (when self-pid (setf (map-elt seen self-pid) t))
+      (push self-entry entries))
+    ;; 2. Managed sprites belonging to current parent.
+    (dolist (s (sprite--registry-all))
+      (when (and (equal (sprite-parent s) self-name)
+                 (or include-decommissioned (sprite--live-p s)))
+        (let ((copy (sprite--make
+                     :name (sprite-name s)
+                     :idx (sprite-idx s)
+                     :parent (sprite-parent s)
+                     :unique-name (sprite-unique-name s)
+                     :pid (sprite-pid s)
+                     :state-dir (sprite-state-dir s)
+                     :spawned-by (sprite-spawned-by s)
+                     :start-time (sprite-start-time s)
+                     :last-contact (sprite-last-contact s)
+                     :running-status (sprite-running-status s)
+                     :startup (sprite-startup s)
+                     :origin nil)))
+          (sprite--merge-process-and-endpoint
+           copy
+           (map-elt proc-by-name (sprite-name s))
+           (map-elt ep-by-name (sprite-name s)))
+          (setf (map-elt seen (sprite-name s)) t)
+          (when (sprite-pid copy)
+            (setf (map-elt seen (sprite-pid copy)) t))
+          (push copy entries))))
+    ;; 3. Other daemons' sprites from sibling state dirs, processes, or endpoints.
+    (dolist (od other-dirs)
+      (let ((name (plist-get od :name))
+            (decomm (plist-get od :decommissioned)))
+        (when (and (not (map-elt seen name))
+                   (or include-decommissioned (not decomm)))
+          (let ((s (sprite--make
+                    :name name
+                    :idx (plist-get od :idx)
+                    :parent (plist-get od :parent)
+                    :unique-name (plist-get od :unique-name)
+                    :state-dir (plist-get od :state-dir)
+                    :running-status (when decomm 'decommissioned)
+                    :origin 'other-sprite)))
+            (sprite--merge-process-and-endpoint
+             s (map-elt proc-by-name name) (map-elt ep-by-name name))
+            (setf (map-elt seen name) t)
+            (when (sprite-pid s) (setf (map-elt seen (sprite-pid s)) t))
+            (push s entries)))))
+    ;; 4. Running processes or server endpoints not yet accounted for.
+    (dolist (p procs)
+      (let ((pid (plist-get p :pid))
+            (pname (plist-get p :name)))
+        (unless (or (map-elt seen pid)
+                    (and pname (map-elt seen pname)))
+          (let* ((parts (and pname (sprite--parse-full-name pname)))
+                 (origin (cond
+                          (parts 'other-sprite)
+                          ((plist-get p :daemon-p) 'external-daemon)
+                          (t 'external-process)))
+                 (display-name (or pname (format "emacs[pid:%d]" pid)))
+                 (s (sprite--make
+                     :name display-name
+                     :idx (and parts (nth 1 parts))
+                     :parent (and parts (nth 0 parts))
+                     :unique-name (or (and parts (nth 2 parts)) display-name)
+                     :pid pid
+                     :start-time (plist-get p :start-time)
+                     :running-status 'running
+                     :command-line (plist-get p :args)
+                     :origin origin)))
+            (when pname
+              (sprite--merge-process-and-endpoint s nil (map-elt ep-by-name pname))
+              (setf (map-elt seen pname) t))
+            (setf (map-elt seen pid) t)
+            (push s entries)))))
+    ;; 5. Server endpoints with no matching process (e.g. stale or unreachable).
+    (dolist (ep endpoints)
+      (let ((ename (plist-get ep :name)))
+        (unless (map-elt seen ename)
+          (let* ((parts (sprite--parse-full-name ename))
+                 (origin (if parts 'other-sprite 'external-daemon))
+                 (s (sprite--make
+                     :name ename
+                     :idx (and parts (nth 1 parts))
+                     :parent (and parts (nth 0 parts))
+                     :unique-name (or (and parts (nth 2 parts)) ename)
+                     :running-status (if (plist-get ep :live) 'running 'dead)
+                     :server-type (plist-get ep :server-type)
+                     :server-file (plist-get ep :server-file)
+                     :origin origin)))
+            (setf (map-elt seen ename) t)
+            (push s entries)))))
+    (nreverse entries)))
+
 ;;;; Definitions — declared sub-sprite instances
 
 (defun sprite--provisional-p (s)
@@ -298,15 +568,25 @@ DIRECTION is the symbol `sent' or `received'.  CONTENT is a string."
                       (format-time-string sprite--log-time-format)
                       content)))))
 
-(defun sprite--emacsclient-address-args (name)
-  "Return the emacsclient CLI arguments that address sprite NAME.
-Sprite daemons started while `server-use-tcp' is non-nil register a TCP
-auth file in `server-auth-dir', not a Unix socket in `server-socket-dir',
-so they must be addressed with `--server-file' rather than
-`--socket-name'."
-  (if (bound-and-true-p server-use-tcp)
-      (list "--server-file" name)
-    (list "--socket-name" name)))
+(defun sprite--emacsclient-address-args (target)
+  "Return the emacsclient CLI arguments that address TARGET.
+TARGET may be a `sprite' struct or a server name string.  When TARGET is
+a struct carrying an explicit `server-type', honor it (`--server-file'
+for `tcp', `--socket-name' for `socket'); otherwise fall back to
+`server-use-tcp'."
+  (let* ((s (and (sprite-p target) target))
+         (stype (and s (sprite-server-type s)))
+         (sfile (and s (sprite-server-file s)))
+         (name (sprite--target-name target)))
+    (cond
+     ((eq stype 'tcp)
+      (list "--server-file" (or sfile name)))
+     ((eq stype 'socket)
+      (list "--socket-name" (or sfile name)))
+     ((bound-and-true-p server-use-tcp)
+      (list "--server-file" name))
+     (t
+      (list "--socket-name" name)))))
 
 (cl-defun sprite--call (name form &key buffer)
   "The single site where emacsclient is invoked for eval-based communication.
@@ -784,36 +1064,183 @@ Returns \"?\" when SECONDS is nil."
    ((< seconds 3600) (format "%dm" (/ seconds 60)))
    (t                (format "%dh" (/ seconds 3600)))))
 
+(defcustom sprite-terminal-configs
+  '(("ghostty"
+     :description "Ghostty new window"
+     :command ("ghostty" "+new-window" "--title=%t" "-e"
+               "emacsclient" "--tty" :address))
+    ("alacritty"
+     :description "Alacritty IPC window"
+     :command ("alacritty" "msg" "create-window" "--title" "%t"
+               "--command" "emacsclient" "--tty" :address))
+    ("kitty"
+     :description "Kitty new OS window"
+     :command ("kitty" "--title" "%t" "emacsclient" "--tty" :address))
+    ("wezterm"
+     :description "WezTerm start window"
+     :command ("wezterm" "start" "--" "emacsclient" "--tty" :address))
+    ("xterm"
+     :description "XTerm window"
+     :command ("xterm" "-T" "%t" "-e" "emacsclient" "--tty" :address)))
+  "Named terminal emulator configs for `sprite-open-terminal-frame'.
+Each entry is `(NAME . SPEC)` where NAME is a string and SPEC is either:
+- a plist with `:command' (a list of string arguments or `:address',
+  where `:address' splices `sprite--emacsclient-address-args', `%n'
+  expands to the daemon name, `%t' to the formatted title, `%f' to the
+  address flag, and `%s' to the socket/server-file name), optional
+  `:description', and optional `:env' (list of \"VAR=VAL\" strings); or
+- a function of `(NAME TITLE ADDRESS-ARGS)` returning a command argv."
+  :type '(alist :key-type string
+                :value-type (choice (plist :key-type symbol :value-type sexp)
+                                    function))
+  :group 'sprite)
+
+(defcustom sprite-terminal-default-config "ghostty"
+  "Default configuration key in `sprite-terminal-configs'.
+When nil, `sprite-open-terminal-frame' prompts for a configuration."
+  :type '(choice (const :tag "Always prompt" nil) string)
+  :group 'sprite)
+
+(defcustom sprite-terminal-title-format "emacs.%s"
+  "Format string for terminal window titles, receiving the target name."
+  :type 'string
+  :group 'sprite)
+
+(defun sprite--read-sprite-for-frame ()
+  "Interactively select a sprite for opening a frame."
+  (let* ((sprites (sprite-resolve-list))
+         (name (sprite--annotated-or-plain-read
+                "sprite:"
+                (seq-map (lambda (s)
+                           (cons (sprite-name s)
+                                 (format "%s  up:%s"
+                                         (or (sprite-running-status s) "?")
+                                         (sprite--format-duration
+                                          (when-let* ((st (sprite-start-time s)))
+                                            (floor (float-time
+                                                    (time-since st))))))))
+                         sprites))))
+    (seq-find (lambda (s) (equal name (sprite-name s))) sprites)))
+
+(defun sprite--read-terminal-config ()
+  "Interactively select a terminal configuration from `sprite-terminal-configs'."
+  (unless sprite-terminal-configs
+    (user-error "No terminal configurations defined in `sprite-terminal-configs'"))
+  (sprite--annotated-or-plain-read
+   "Terminal config: "
+   (seq-map (lambda (entry)
+              (let ((name (car entry))
+                    (spec (cdr entry)))
+                (cons name
+                      (cond
+                       ((and (listp spec) (plist-get spec :description)))
+                       ((functionp spec) "function")
+                       ((and (listp spec) (plist-get spec :command))
+                        (mapconcat (lambda (x) (format "%s" x))
+                                   (plist-get spec :command) " "))
+                       (t "")))))
+            sprite-terminal-configs)
+   sprite-terminal-default-config))
+
+(defun sprite--expand-terminal-arg (arg name title addr-args)
+  "Expand placeholders in terminal argument string ARG."
+  (let ((flag (car addr-args))
+        (sock (cadr addr-args)))
+    (replace-regexp-in-string
+     "%[ntfs]"
+     (lambda (match)
+       (pcase match
+         ("%n" name)
+         ("%t" title)
+         ("%f" (or flag ""))
+         ("%s" (or sock ""))))
+     arg t t)))
+
+(defun sprite--resolve-terminal-command (target &optional config-name address-args)
+  "Build terminal launch plist `(:command ARGV :env ENV)' for TARGET.
+CONFIG-NAME selects an entry from `sprite-terminal-configs', defaulting
+to `sprite-terminal-default-config'.  ADDRESS-ARGS overrides
+`sprite--emacsclient-address-args' when supplied."
+  (let* ((name (sprite--target-name target))
+         (key (or config-name sprite-terminal-default-config))
+         (entry (and key (assoc key sprite-terminal-configs))))
+    (unless entry
+      (user-error "Unknown terminal config: %S" key))
+    (let* ((spec (cdr entry))
+           (title (format sprite-terminal-title-format name))
+           (addr-args (or address-args (sprite--emacsclient-address-args name))))
+      (cond
+       ((functionp spec)
+        (let ((cmd (funcall spec name title addr-args)))
+          (unless (and (consp cmd) (seq-every-p #'stringp cmd))
+            (user-error "Terminal config %S must return a list of strings" key))
+          (list :command cmd :env nil)))
+       ((listp spec)
+        (let ((template (plist-get spec :command)))
+          (unless (consp template)
+            (user-error "Terminal config %S has no :command list" key))
+          (let ((argv (mapcan
+                       (lambda (el)
+                         (cond
+                          ((eq el :address) (copy-sequence addr-args))
+                          ((stringp el)
+                           (list (sprite--expand-terminal-arg el name title addr-args)))
+                          (t (user-error "Invalid element in terminal :command: %S" el))))
+                       template)))
+            (list :command argv :env (plist-get spec :env)))))
+       (t (user-error "Invalid terminal config spec for %S" key))))))
+
 ;;;###autoload
 (defun sprite-open-frame (sprite)
   "Open a new Emacs frame connected to SPRITE.
+SPRITE may be a `sprite' struct or target name string.
 When called interactively, select from accessible sprites via
 `annotated-completing-read' (when available), annotated with status and
 uptime."
-  (interactive
-   (list (let* ((sprites (sprite-resolve-list))
-                (name (sprite--annotated-or-plain-read
-                       "sprite:"
-                       (seq-map (lambda (s)
-                                  (cons (sprite-name s)
-                                        (format "%s  up:%s"
-                                                (or (sprite-running-status s) "?")
-                                                (sprite--format-duration
-                                                 (when-let* ((st (sprite-start-time s)))
-                                                   (floor (float-time
-                                                           (time-since st))))))))
-                                sprites))))
-           (seq-find (lambda (s) (equal name (sprite-name s))) sprites))))
+  (interactive (list (sprite--read-sprite-for-frame)))
   (unless sprite
     (user-error "No sprite selected"))
-  (let ((name (sprite-name sprite)))
+  (let ((name (sprite--target-name sprite)))
     (with-environment-variables (("DISPLAY" (or (getenv "DISPLAY") ":0"))
                                  ("TERM" nil))
       (apply #'start-process
              (format "sprite-frame-%s" name)
              (get-buffer-create (sprite--log-buffer-name name))
              "emacsclient" "--no-wait" "--create-frame"
-             (sprite--emacsclient-address-args name)))))
+             (sprite--emacsclient-address-args sprite)))))
+
+;;;###autoload
+(defun sprite-open-terminal-frame (sprite &optional config-name address-args)
+  "Open a terminal frame running `emacsclient --tty' for SPRITE.
+SPRITE may be a `sprite' struct or target name string.
+CONFIG-NAME selects an entry from `sprite-terminal-configs', defaulting
+to `sprite-terminal-default-config'.  With a prefix argument interactively
+\(or when `sprite-terminal-default-config' is nil), prompt for CONFIG-NAME.
+Optional ADDRESS-ARGS overrides `sprite--emacsclient-address-args'."
+  (interactive
+   (let* ((s (sprite--read-sprite-for-frame))
+          (cfg (if (or current-prefix-arg (null sprite-terminal-default-config))
+                   (sprite--read-terminal-config)
+                 sprite-terminal-default-config)))
+     (list s cfg)))
+  (unless sprite
+    (user-error "No sprite selected"))
+  (let* ((name (sprite--target-name sprite))
+         (resolved (sprite--resolve-terminal-command
+                    name config-name
+                    (or address-args (sprite--emacsclient-address-args sprite))))
+         (argv (plist-get resolved :command))
+         (extra-env (plist-get resolved :env))
+         (exe (car argv)))
+    (unless (executable-find exe)
+      (user-error "Terminal executable %S not found in PATH" exe))
+    (let ((process-environment (append extra-env process-environment)))
+      (with-environment-variables (("DISPLAY" (or (getenv "DISPLAY") ":0"))
+                                   ("TERM" nil))
+        (apply #'start-process
+               (format "sprite-tty-frame-%s" name)
+               (get-buffer-create (sprite--log-buffer-name name))
+               exe (cdr argv))))))
 
 ;;;; Fleet API
 
@@ -990,6 +1417,7 @@ Returns the list of newly created `sprite' structs."
   "R" #'sprite-restart-all
   "l" #'sprite-list
   "o" #'sprite-open-frame
+  "t" #'sprite-open-terminal-frame
   "n" #'sprite-get-or-create-next
   "u" #'sprite-reset
   "w" #'sprite-wipe

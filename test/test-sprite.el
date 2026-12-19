@@ -1606,5 +1606,202 @@ and `sprite-communication-fallback' is non-nil."
           (delete-directory server-auth-dir t)
           (delete-directory sym-target t))))))
 
+;;;; Terminal frame support
+
+(ert-deftest sprite/resolve-terminal-command-expands-presets ()
+  "Terminal presets expand placeholders and splice emacsclient address args."
+  (let ((server-use-tcp nil)
+        (sprite-terminal-default-config "ghostty")
+        (sprite-terminal-title-format "emacs.%s"))
+    (let ((res (sprite--resolve-terminal-command "work.0.edit")))
+      (should (equal (plist-get res :command)
+                     '("ghostty" "+new-window" "--title=emacs.work.0.edit"
+                       "-e" "emacsclient" "--tty" "--socket-name" "work.0.edit")))))
+  (let ((server-use-tcp t)
+        (sprite-terminal-title-format "term:%s"))
+    (let ((res (sprite--resolve-terminal-command "work.0.edit" "alacritty")))
+      (should (equal (plist-get res :command)
+                     '("alacritty" "msg" "create-window" "--title" "term:work.0.edit"
+                       "--command" "emacsclient" "--tty" "--server-file" "work.0.edit")))))
+  (let* ((sprite-terminal-configs
+          `(("custom" . ,(lambda (name title addr)
+                           (append (list "my-term" title name) addr))))))
+    (let ((server-use-tcp nil))
+      (should (equal (plist-get (sprite--resolve-terminal-command "w" "custom") :command)
+                     '("my-term" "emacs.w" "w" "--socket-name" "w")))))
+  (should-error (sprite--resolve-terminal-command "work.0.edit" "nonexistent")
+                :type 'user-error))
+
+(ert-deftest sprite/open-terminal-frame-launches-and-validates ()
+  "`sprite-open-terminal-frame' checks executable and invokes start-process."
+  (let ((server-use-tcp nil)
+        (sprite-terminal-default-config "ghostty")
+        (started nil)
+        (s (sprite--make :name "work.0.term" :idx 0 :parent "work")))
+    (cl-letf (((symbol-function 'executable-find) (lambda (_) nil)))
+      (should-error (sprite-open-terminal-frame s) :type 'user-error))
+    (cl-letf (((symbol-function 'executable-find) (lambda (exe) (concat "/usr/bin/" exe)))
+              ((symbol-function 'start-process)
+               (lambda (name buf prog &rest args)
+                 (setq started (list name (buffer-name buf) prog args))
+                 nil)))
+      (unwind-protect
+          (progn
+            (sprite-open-terminal-frame s)
+            (should (equal (nth 0 started) "sprite-tty-frame-work.0.term"))
+            (should (equal (nth 1 started) "*sprite:work.0.term*"))
+            (should (equal (nth 2 started) "ghostty"))
+            (should (equal (nth 3 started)
+                           '("+new-window" "--title=emacs.work.0.term"
+                             "-e" "emacsclient" "--tty" "--socket-name" "work.0.term"))))
+        (when-let* ((buf (get-buffer "*sprite:work.0.term*")))
+          (kill-buffer buf))))))
+
+(ert-deftest sprite/list-terminal-frame-commands-and-bindings ()
+  "Keymaps and list commands support opening terminal frames."
+  (should (eq #'sprite-open-terminal-frame (keymap-lookup sprite-mode-command-map "t")))
+  (should (eq #'sprite-list-open-terminal-frame (keymap-lookup sprite-list-mode-map "t")))
+  (should (eq #'sprite-list-open-terminal-frame-choose (keymap-lookup sprite-list-mode-map "T")))
+  (let ((s (sprite--make :name "work.0.term" :idx 0 :parent "work"))
+        (calls nil)
+        (sprite-terminal-default-config "ghostty"))
+    (cl-letf (((symbol-function 'sprite-list--frame-target-at-point) (lambda () s))
+              ((symbol-function 'sprite--read-terminal-config) (lambda () "kitty"))
+              ((symbol-function 'sprite-open-terminal-frame)
+               (lambda (target &optional cfg _addr)
+                 (push (list (sprite-name target) cfg) calls))))
+      (sprite-list-open-terminal-frame)
+      (sprite-list-open-terminal-frame-choose)
+      (should (equal (nreverse calls)
+                     '(("work.0.term" "ghostty")
+                       ("work.0.term" "kitty")))))))
+
+;;;; Unified all-Emacses discovery and filtering
+
+(ert-deftest sprite/parse-emacs-args-variants ()
+  "Parse daemon names, instance IDs, and batch flags from argv strings."
+  (should (equal (sprite--parse-emacs-args "emacs --daemon=tychoish --chdir /tmp")
+                 '(:daemon-name "tychoish" :daemon-p t :instance-id nil :batch-p nil)))
+  (should (equal (sprite--parse-emacs-args "/usr/bin/emacs --bg-daemon=solo.6.worker-0")
+                 '(:daemon-name "solo.6.worker-0" :daemon-p t :instance-id nil :batch-p nil)))
+  (should (equal (sprite--parse-emacs-args "emacs --daemon")
+                 '(:daemon-name "server" :daemon-p t :instance-id nil :batch-p nil)))
+  (should (equal (sprite--parse-emacs-args "emacs --id=custom --debug-init")
+                 '(:daemon-name nil :daemon-p nil :instance-id "custom" :batch-p nil)))
+  (should (equal (sprite--parse-emacs-args "emacs --batch -Q --eval nil")
+                 '(:daemon-name nil :daemon-p nil :instance-id nil :batch-p t))))
+
+(ert-deftest sprite/discover-all-instances-merges-without-polluting-registry ()
+  "System-wide discovery finds managed, other-daemon, and external Emacses."
+  (sprite-test/with-temp-state-dir
+    (sprite-test/with-registry
+      (let* ((managed (sprite--make :name "work.0.worker" :idx 0
+                                    :parent "work" :unique-name "worker"))
+             (other-dirs (list (list :name "solo.0.helper" :parent "solo" :idx 0
+                                     :unique-name "helper" :state-dir "/tmp/solo.0.helper"
+                                     :decommissioned nil)))
+             (procs (list (list :pid 101 :name "work.0.worker" :daemon-p t
+                                :args "emacs --daemon=work.0.worker" :start-time '(0 0 0 0))
+                          (list :pid 202 :name "tychoish" :daemon-p t
+                                :args "emacs --daemon=tychoish" :start-time '(0 0 0 0))
+                          (list :pid 303 :name "solo.0.helper" :daemon-p t
+                                :args "emacs --daemon=solo.0.helper" :start-time '(0 0 0 0))
+                          (list :pid 404 :name nil :daemon-p nil
+                                :args "emacs --debug-init" :start-time '(0 0 0 0))))
+             (endpoints (list (list :name "hud" :server-type 'tcp
+                                    :server-file "/tmp/server/hud" :live t))))
+        (sprite--registry-put managed)
+        (cl-letf (((symbol-function 'sprite-instance-name) (lambda () "work"))
+                  ((symbol-function 'sprite--discover-state-dirs) (lambda () nil))
+                  ((symbol-function 'sprite--list-emacs-processes) (lambda () procs))
+                  ((symbol-function 'sprite--discover-server-endpoints) (lambda () endpoints))
+                  ((symbol-function 'sprite--discover-other-state-dirs) (lambda () other-dirs)))
+          (let* ((all (sprite-discover-all-instances))
+                 (by-name (mapcar (lambda (s) (cons (sprite-name s) s)) all)))
+            ;; Registry stays scoped to our managed sprite only.
+            (should (= 1 (length (sprite--registry-all))))
+            (should (eq 'self (sprite-origin (cdr (assoc "work" by-name)))))
+            (should (null (sprite-origin (cdr (assoc "work.0.worker" by-name)))))
+            (should (= 101 (sprite-pid (cdr (assoc "work.0.worker" by-name)))))
+            (should (eq 'other-sprite (sprite-origin (cdr (assoc "solo.0.helper" by-name)))))
+            (should (eq 'external-daemon (sprite-origin (cdr (assoc "tychoish" by-name)))))
+            (should (eq 'external-daemon (sprite-origin (cdr (assoc "hud" by-name)))))
+            (should (eq 'tcp (sprite-server-type (cdr (assoc "hud" by-name)))))
+            (should (eq 'external-process
+                        (sprite-origin (cdr (assoc "emacs[pid:404]" by-name)))))))))))
+
+(ert-deftest sprite/list-displays-external-and-filters ()
+  "`sprite-list' distinguishes external instances and supports role/daemon/status filters."
+  (let* ((self (sprite--make :name "work" :unique-name "work" :pid 100
+                             :running-status 'running :origin 'self))
+         (managed (sprite--make :name "work.0.w" :idx 0 :parent "work"
+                                :unique-name "w" :pid 101 :running-status 'running))
+         (other (sprite--make :name "solo.0.h" :idx 0 :parent "solo"
+                              :unique-name "h" :pid 202 :running-status 'running
+                              :origin 'other-sprite))
+         (ext-daemon (sprite--make :name "hud" :unique-name "hud" :pid 303
+                                   :running-status 'running :origin 'external-daemon
+                                   :server-type 'tcp :server-file "/tmp/hud"))
+         (ext-dead (sprite--make :name "old-daemon" :unique-name "old-daemon"
+                                 :running-status 'dead :origin 'external-daemon))
+         (ext-proc (sprite--make :name "emacs[pid:404]" :unique-name "emacs[pid:404]"
+                                 :pid 404 :running-status 'running
+                                 :origin 'external-process))
+         (instances (list self managed other ext-daemon ext-dead ext-proc))
+         (buf (get-buffer-create "*sprite-list-filter-test*")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'sprite-discover-all-instances) (lambda (&optional _) instances))
+                  ((symbol-function 'sprite-list--query-buffer-count) (lambda (_) 3))
+                  ((symbol-function 'sprite--decommissioned-p) (lambda (_) nil)))
+          (with-current-buffer buf
+            (sprite-list-mode)
+            (sprite-list-refresh)
+            (let ((text (buffer-string)))
+              (should (string-match-p "work\\.0\\.w" text))
+              (should (string-match-p "solo\\.0\\.h" text))
+              (should (string-match-p "hud" text))
+              (should (string-match-p "emacs\\[pid:404\\]" text))
+              (should (string-match-p "(external)" text))
+              (should (string-match-p "daemon:solo" text)))
+            ;; External daemon allows frame, refuses managed lifecycle actions.
+            (goto-char (point-min))
+            (should (search-forward "hud" nil t))
+            (beginning-of-line)
+            (should-not (sprite-list--sprite-at-point-p))
+            (should (sprite-list--can-open-frame-p))
+            (should-error (sprite-list--sprite-at-point) :type 'user-error)
+            ;; Standalone process cannot open frame.
+            (goto-char (point-min))
+            (should (search-forward "emacs[pid:404]" nil t))
+            (beginning-of-line)
+            (should-not (sprite-list--can-open-frame-p))
+            ;; Role filter: managed
+            (sprite-list-filter-role 'managed)
+            (should (string-match-p "work\\.0\\.w" (buffer-string)))
+            (should-not (string-match-p "hud" (buffer-string)))
+            (should-not (string-match-p "solo\\.0\\.h" (buffer-string)))
+            ;; Role filter: external
+            (sprite-list-filter-role 'external)
+            (should-not (string-match-p "work\\.0\\.w" (buffer-string)))
+            (should (string-match-p "hud" (buffer-string)))
+            (should (string-match-p "solo\\.0\\.h" (buffer-string)))
+            ;; Daemon filter: solo
+            (sprite-list-clear-filters)
+            (sprite-list-filter-daemon "solo")
+            (should (string-match-p "solo\\.0\\.h" (buffer-string)))
+            (should-not (string-match-p "work\\.0\\.w" (buffer-string)))
+            (should-not (string-match-p "hud" (buffer-string)))
+            ;; Status filter: stopped
+            (sprite-list-clear-filters)
+            (sprite-list-filter-status 'stopped)
+            (should (string-match-p "old-daemon" (buffer-string)))
+            (should-not (string-match-p "work\\.0\\.w" (buffer-string)))
+            ;; Clear filters restores all
+            (sprite-list-clear-filters)
+            (should (string-match-p "work\\.0\\.w" (buffer-string)))
+            (should (string-match-p "hud" (buffer-string)))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
 (provide 'test-sprite)
 ;;; test-sprite.el ends here
