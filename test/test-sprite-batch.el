@@ -15,22 +15,23 @@
 (require 'sprite-batch)
 
 (ert-deftest sprite-batch/timing-includes-autoload ()
-  "A slow autoload is included in the operation timing."
+  "A slow autoload is included in the `logx' operation timing."
   (let ((file (make-temp-file "sprite-test-autoload-" nil ".el"))
-        (sprite-slow-op-reporting t)
-        (sprite-slow-op-threshold 0.05)
-        (message-log-max t)
-        (inhibit-message t))
+        (logx-category-levels '((sprite . debug)))
+        (received nil))
+    (logx-register-subscriber 'sprite-batch-test-sub (lambda (ev) (push ev received)))
     (unwind-protect
         (progn
           (with-temp-file file
             (insert "(sleep-for 0.2)\n(defun sprite-test--timed-autoload () nil)\n"))
           (autoload 'sprite-test--timed-autoload file)
-          (let ((start (with-current-buffer (get-buffer-create "*Messages*") (point-max))))
-            (sprite-batch--execute-operation 'sprite-test--timed-autoload)
-            (with-current-buffer "*Messages*"
-              (should (string-match-p "sprite-test--timed-autoload:"
-                                      (buffer-substring-no-properties start (point-max)))))))
+          (sprite-batch--execute-operation 'sprite-test--timed-autoload)
+          (should (= 1 (length received)))
+          (let ((ev (car received)))
+            (should (string-match-p "sprite-test--timed-autoload in "
+                                    (plist-get ev :msg)))
+            (should (>= (plist-get (plist-get ev :data) :duration_s) 0.15))))
+      (logx-unregister-subscriber 'sprite-batch-test-sub)
       (fmakunbound 'sprite-test--timed-autoload)
       (delete-file file))))
 

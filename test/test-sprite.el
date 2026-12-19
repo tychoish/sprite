@@ -1227,52 +1227,29 @@ and `sprite-communication-fallback' is non-nil."
         (should (null timers))))))
 
 (ert-deftest sprite/execute-startup-operation-timing-logged ()
-  "Log operation duration when `sprite-slow-op-reporting' is enabled."
-  (let ((logged nil)
-        (sprite-slow-op-reporting t)
-        (sprite-slow-op-threshold -1.0))
-    (cl-letf (((symbol-function 'message)
-               (lambda (fmt &rest args)
-                 (push (apply #'format fmt args) logged))))
-      (sprite--execute-startup-operation (lambda () 'done))
-      (should (equal 1 (length logged)))
-      (should (string-prefix-p "[op]: <sprite> [startup]" (car logged))))))
+  "Emit `logx' timing telemetry when `sprite' category level is `debug'."
+  (let ((received nil)
+        (logx-category-levels '((sprite . debug))))
+    (logx-register-subscriber 'sprite-test-sub (lambda (ev) (push ev received)))
+    (unwind-protect
+        (progn
+          (sprite--execute-startup-operation (lambda () 'done))
+          (should (= 1 (length received)))
+          (should (eq (plist-get (car received) :cat) 'sprite))
+          (should (string-prefix-p "[startup] " (plist-get (car received) :msg))))
+      (logx-unregister-subscriber 'sprite-test-sub))))
 
 (ert-deftest sprite/execute-startup-operation-timing-skipped-when-disabled ()
-  "Do not emit timing messages when reporting is disabled."
-  (let ((logged nil)
-        (sprite-slow-op-reporting nil)
-        (init-file-debug nil))
-    (cl-letf (((symbol-function 'message)
-               (lambda (fmt &rest args)
-                 (push (apply #'format fmt args) logged))))
-      (sprite--execute-startup-operation (lambda () 'done))
-      (should (null logged)))))
-
-(ert-deftest sprite/with-sprite-slow-op-timer-logs-when-enabled ()
-  "Log operation duration when `sprite-slow-op-reporting' is enabled."
-  (let ((logged nil)
-        (sprite-slow-op-reporting t)
-        (sprite-slow-op-threshold -1.0))
-    (cl-letf (((symbol-function 'message)
-               (lambda (fmt &rest args)
-                 (push (apply #'format fmt args) logged))))
-      (let ((val (with-sprite-slow-op-timer "custom-task" (+ 10 20))))
-        (should (= val 30))
-        (should (equal 1 (length logged)))
-        (should (string-prefix-p "[op]: <sprite> custom-task:" (car logged)))))))
-
-(ert-deftest sprite/with-sprite-slow-op-timer-noop-when-disabled ()
-  "Return body value and do not emit messages when reporting is disabled."
-  (let ((logged nil)
-        (sprite-slow-op-reporting nil)
-        (init-file-debug nil))
-    (cl-letf (((symbol-function 'message)
-               (lambda (fmt &rest args)
-                 (push (apply #'format fmt args) logged))))
-      (let ((val (with-sprite-slow-op-timer "custom-task" (+ 10 20))))
-        (should (= val 30))
-        (should (null logged))))))
+  "Do not emit `logx' timing events when `sprite' level is below threshold."
+  (let ((received nil)
+        (logx-default-level 'info)
+        (logx-category-levels '((sprite . info))))
+    (logx-register-subscriber 'sprite-test-sub (lambda (ev) (push ev received)))
+    (unwind-protect
+        (progn
+          (sprite--execute-startup-operation (lambda () 'done))
+          (should (null received)))
+      (logx-unregister-subscriber 'sprite-test-sub))))
 
 ;;;; Fleet restart-all and start-sprites commands
 

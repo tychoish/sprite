@@ -5,8 +5,8 @@
 
 ;;; Commentary:
 ;; Sequential batch execution of operations yielding between tasks via idle
-;; timers, with argument passing, error isolation, slow-op logging, and
-;; execution in designated frame and buffer contexts.
+;; timers, with argument passing, error isolation, `logx' timing telemetry,
+;; and execution in designated frame and buffer contexts.
 ;; Cancel with `sprite-batch-cancel' (ACR menu).  Opt in to `C-g' / `C-x C-g'
 ;; keys with `sprite-batch-mode' (buffer) or `global-sprite-batch-mode'.
 
@@ -17,6 +17,7 @@
 (require 'map)
 (require 'pcase)
 (require 'subr-x)
+(require 'logx)
 (require 'sprite)
 
 (defgroup sprite-batch nil
@@ -208,14 +209,16 @@ when `:when' evaluates nil or `:unless' evaluates non-nil, THUNK is
 (defun sprite-batch--execute-operation (fn &optional args frame buffer log-prefix)
   "Run operation FN with ARGS in FRAME and BUFFER context, reporting errors.
 FN is anything `sprite-batch--resolve-entry' accepts.
-When `sprite-slow-op-reporting' or `init-file-debug' is non-nil,
-log operation duration with LOG-PREFIX if it exceeds `sprite-slow-op-threshold'."
+Emits `logx-time' telemetry under category `sprite' at `:debug' level
+with LOG-PREFIX and the resolved operation label."
   (let ((label (sprite-batch--entry-label fn)))
     (condition-case err
         (sprite-batch--with-context frame buffer
           (let ((resolved (sprite-batch--resolve-entry fn args)))
             (setq label (car resolved))
-            (with-sprite-slow-op-timer (format "%s %s" (or log-prefix "[run]") label)
+            (logx-time (:cat 'sprite
+                        :level :debug
+                        :msg (format "%s %s" (or log-prefix "[run]") label))
               (funcall (cdr resolved)))))
       (error (message "[sprite] sprite-run-batch operation %S failed: %s"
                       label (error-message-string err))))))
