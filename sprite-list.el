@@ -84,6 +84,9 @@ One of nil (all), `managed', `daemons', `sprites', or `external'.")
 (defvar-local sprite-list--filter-tag nil
   "Tag filter in `sprite-list-mode', or nil for all.")
 
+(defvar-local sprite-list--marked nil
+  "Hash table mapping marked sprite full names to t in `sprite-list-mode'.")
+
 (defun sprite-list--decommissioned-entry-p (s)
   "Return non-nil if entry S represents a decommissioned sprite."
   (or (eq (sprite-running-status s) 'decommissioned)
@@ -258,7 +261,15 @@ Optional SELF-STRUCT supplies pre-populated metadata."
     (define-key map (kbd "c") #'sprite-list-create)
     (define-key map (kbd "S") #'sprite-list-start-sprites)
     (define-key map (kbd "d") #'sprite-list-decommission)
+    (define-key map (kbd "x") #'sprite-list-decommission-marked)
+    (define-key map (kbd "SPC") #'sprite-list-toggle-mark)
+    (define-key map (kbd "M") #'sprite-list-mark)
+    (define-key map (kbd "DEL") #'sprite-list-unmark)
+    (define-key map (kbd "U") #'sprite-list-unmark-all)
     (define-key map (kbd "l d") #'sprite-list-toggle-decommissioned)
+    (define-key map (kbd "l u") #'sprite-list-mark-unused)
+    (define-key map (kbd "l x") #'sprite-list-decommission-unused)
+    (define-key map (kbd "l k") #'sprite-list-cleanup-unused)
     (define-key map (kbd "l r") #'sprite-list-filter-role)
     (define-key map (kbd "l p") #'sprite-list-filter-daemon)
     (define-key map (kbd "l s") #'sprite-list-filter-status)
@@ -298,18 +309,120 @@ Optional SELF-STRUCT supplies pre-populated metadata."
          '("Last Seen" 12  nil)
          '("Tags"      16  nil)
          '("Spawned By" 20 nil)))
+  (setq tabulated-list-padding 2)
+  (setq sprite-list--marked (make-hash-table :test #'equal))
   (setq tabulated-list-sort-key '("Name" . nil))
   (tabulated-list-init-header))
 
+(defun sprite-list--find-row-by-name (name)
+  "Return line-beginning position for row matching NAME, or nil."
+  (when name
+    (save-excursion
+      (goto-char (point-min))
+      (let (found)
+        (while (and (not found) (not (eobp)))
+          (when-let* ((s (sprite-list--entry-at-point))
+                      ((equal (sprite-name s) name)))
+            (setq found (line-beginning-position)))
+          (forward-line 1))
+        found))))
+
+(defun sprite-list--apply-marks ()
+  "Render `*' tags for every marked sprite in the overview buffer."
+  (when (hash-table-p sprite-list--marked)
+    (save-excursion
+      (goto-char (point-min))
+      (while (not (eobp))
+        (when-let* ((s (sprite-list--entry-at-point)))
+          (tabulated-list-put-tag
+           (if (map-elt sprite-list--marked (sprite-name s)) "*" " ")
+           nil))
+        (forward-line 1)))))
+
+(defun sprite-list--move-to-line (line &optional col)
+  "Move point to LINE (clamped to buffer bounds) and optional COL."
+  (goto-char (point-min))
+  (forward-line (max 0 (1- line)))
+  (when (and (eobp) (not (bobp)))
+    (forward-line -1))
+  (when col
+    (move-to-column (min col (- (line-end-position) (line-beginning-position))))))
+
 (defun sprite-list-refresh ()
-  "Refresh the sprite and Emacs overview buffer."
+  "Refresh the sprite and Emacs overview buffer, preserving point and scroll."
   (interactive)
-  (setq tabulated-list-entries
-        (thread-last (sprite-discover-all-instances sprite-list--show-decommissioned)
-          (seq-filter #'sprite-list--matches-filters-p)
-          (seq-map #'sprite-list--build-list-entry)))
-  (sprite-list--update-mode-name)
-  (tabulated-list-print t))
+  (let* ((fresh (= (buffer-size) 0))
+         (cur-s (unless fresh (sprite-list--entry-at-point)))
+         (cur-name (and cur-s (sprite-name cur-s)))
+         (cur-col (current-column))
+         (cur-line (line-number-at-pos))
+         (next-name (unless fresh
+                      (save-excursion
+                        (when (zerop (forward-line 1))
+                          (when-let* ((s (sprite-list--entry-at-point)))
+                            (sprite-name s))))))
+         (prev-name (unless fresh
+                      (save-excursion
+                        (when (zerop (forward-line -1))
+                          (when-let* ((s (sprite-list--entry-at-point)))
+                            (sprite-name s))))))
+         (wins (unless fresh
+                 (seq-map
+                  (lambda (w)
+                    (let* ((ws (window-start w))
+                           (ws-entry (save-excursion
+                                       (goto-char ws)
+                                       (sprite-list--entry-at-point)))
+                           (wp (window-point w))
+                           (wp-entry (save-excursion
+                                       (goto-char wp)
+                                       (sprite-list--entry-at-point)))
+                           (wp-col (save-excursion
+                                     (goto-char wp)
+                                     (current-column))))
+                      (list w
+                            (and ws-entry (sprite-name ws-entry))
+                            (line-number-at-pos ws)
+                            (and wp-entry (sprite-name wp-entry))
+                            (line-number-at-pos wp)
+                            wp-col)))
+                  (get-buffer-window-list (current-buffer) nil t)))))
+    (setq tabulated-list-entries
+          (thread-last (sprite-discover-all-instances sprite-list--show-decommissioned)
+            (seq-filter #'sprite-list--matches-filters-p)
+            (seq-map #'sprite-list--build-list-entry)))
+    (sprite-list--update-mode-name)
+    (tabulated-list-print nil)
+    (sprite-list--apply-marks)
+    (if fresh
+        (goto-char (point-min))
+      (let ((target (or (sprite-list--find-row-by-name cur-name)
+                        (sprite-list--find-row-by-name next-name)
+                        (sprite-list--find-row-by-name prev-name))))
+        (if target
+            (progn
+              (goto-char target)
+              (move-to-column (min cur-col
+                                   (- (line-end-position) (line-beginning-position)))))
+          (sprite-list--move-to-line cur-line cur-col)))
+      (dolist (entry wins)
+        (pcase-let ((`(,w ,ws-name ,ws-line ,wp-name ,wp-line ,wp-col) entry))
+          (when (window-live-p w)
+            (let ((ws-pos (or (sprite-list--find-row-by-name ws-name)
+                              (save-excursion
+                                (sprite-list--move-to-line ws-line)
+                                (line-beginning-position)))))
+              (set-window-start w ws-pos t))
+            (if (eq w (selected-window))
+                (set-window-point w (point))
+              (save-excursion
+                (if-let* ((wp-pos (sprite-list--find-row-by-name wp-name)))
+                    (progn
+                      (goto-char wp-pos)
+                      (move-to-column (min wp-col
+                                           (- (line-end-position) (line-beginning-position)))))
+                  (sprite-list--move-to-line wp-line wp-col))
+                (set-window-point w (point))))))))))
 
 (require 'help-mode)
 
@@ -447,7 +560,176 @@ Signals an error if point is on the parent-instance or external row."
   (when-let* ((name (sprite-name (sprite-list--sprite-at-point)))
               ((yes-or-no-p (format "Decommission sprite %s? " name))))
     (sprite-decommission name)
+    (when (hash-table-p sprite-list--marked)
+      (map-delete sprite-list--marked name))
     (sprite-list-refresh)))
+
+(defun sprite-list--entry-running-p (s)
+  "Return non-nil when managed sprite S appears to be running."
+  (pcase (sprite-running-status s)
+    ('running t)
+    ((or 'dead 'failed 'decommissioned) nil)
+    (_ (and (not (sprite--provisional-p s))
+            (sprite--running-p (sprite-name s))))))
+
+(defun sprite-list--unused-entry-p (s &optional include-protected)
+  "Return non-nil when S is an unused managed sprite eligible for cleanup.
+Unless INCLUDE-PROTECTED is non-nil, sprites tagged `dedicated' or
+`interactive' are excluded."
+  (and (sprite-list--managed-sprite-p s)
+       (not (sprite--provisional-p s))
+       (not (sprite-list--decommissioned-entry-p s))
+       (not (sprite-list--entry-running-p s))
+       (or include-protected
+           (not (seq-some (lambda (tag) (memq tag '(dedicated interactive)))
+                          (sprite-tags s))))))
+
+(defun sprite-list--unused-candidates (&optional include-protected)
+  "Return managed unused sprites currently listed in the overview buffer.
+INCLUDE-PROTECTED has the same meaning as in `sprite-list--unused-entry-p'."
+  (delq nil
+        (seq-map (lambda (entry)
+                   (let ((s (car entry)))
+                     (when (sprite-list--unused-entry-p s include-protected)
+                       s)))
+                 tabulated-list-entries)))
+
+(defun sprite-list-toggle-mark ()
+  "Toggle the selection mark on the managed sprite at point."
+  (interactive)
+  (let* ((s (sprite-list--sprite-at-point))
+         (name (sprite-name s)))
+    (unless (hash-table-p sprite-list--marked)
+      (setq sprite-list--marked (make-hash-table :test #'equal)))
+    (if (map-elt sprite-list--marked name)
+        (progn
+          (map-delete sprite-list--marked name)
+          (tabulated-list-put-tag " " nil))
+      (setf (map-elt sprite-list--marked name) t)
+      (tabulated-list-put-tag "*" nil))))
+
+(defun sprite-list-mark ()
+  "Mark the managed sprite at point and move to the next line."
+  (interactive)
+  (let ((s (sprite-list--sprite-at-point)))
+    (unless (hash-table-p sprite-list--marked)
+      (setq sprite-list--marked (make-hash-table :test #'equal)))
+    (setf (map-elt sprite-list--marked (sprite-name s)) t)
+    (tabulated-list-put-tag "*" t)))
+
+(defun sprite-list-unmark ()
+  "Unmark the sprite at point and move to the previous line."
+  (interactive)
+  (when-let* ((s (sprite-list--entry-at-point)))
+    (when (hash-table-p sprite-list--marked)
+      (map-delete sprite-list--marked (sprite-name s)))
+    (tabulated-list-put-tag " " nil))
+  (forward-line -1))
+
+(defun sprite-list-unmark-all ()
+  "Clear all marks in the overview buffer."
+  (interactive)
+  (when (hash-table-p sprite-list--marked)
+    (clrhash sprite-list--marked))
+  (sprite-list--apply-marks)
+  (message "Cleared all sprite marks"))
+
+(defun sprite-list-mark-unused (&optional include-protected)
+  "Mark all unused (stopped/dead/failed) managed sprites in the list.
+With prefix argument INCLUDE-PROTECTED, also mark stopped sprites tagged
+`dedicated' or `interactive'."
+  (interactive "P")
+  (unless (hash-table-p sprite-list--marked)
+    (setq sprite-list--marked (make-hash-table :test #'equal)))
+  (let ((targets (sprite-list--unused-candidates include-protected)))
+    (dolist (s targets)
+      (setf (map-elt sprite-list--marked (sprite-name s)) t))
+    (sprite-list--apply-marks)
+    (message "Marked %d unused sprite(s)" (length targets))
+    (length targets)))
+
+(defun sprite-list--decommission-many (names)
+  "Decommission each sprite in NAMES, returning count of succeeded ones."
+  (let ((count 0))
+    (dolist (name names)
+      (condition-case nil
+          (progn
+            (sprite-decommission name)
+            (when (hash-table-p sprite-list--marked)
+              (map-delete sprite-list--marked name))
+            (cl-incf count))
+        (error nil)))
+    count))
+
+(defun sprite-list-decommission-marked ()
+  "Decommission all marked sprites in the overview buffer."
+  (interactive)
+  (let ((names (and (hash-table-p sprite-list--marked)
+                    (seq-sort #'string< (map-keys sprite-list--marked)))))
+    (unless names
+      (user-error "No sprites marked"))
+    (when (yes-or-no-p (format "Decommission %d marked sprite(s)? " (length names)))
+      (let ((done (sprite-list--decommission-many names)))
+        (sprite-list-refresh)
+        (message "Decommissioned %d of %d marked sprite(s)" done (length names))
+        done))))
+
+(defun sprite-list-decommission-unused (&optional include-protected)
+  "Decommission all unused (stopped/dead/failed) managed sprites in the list.
+With prefix argument INCLUDE-PROTECTED, include stopped sprites tagged
+`dedicated' or `interactive'."
+  (interactive "P")
+  (let ((names (seq-map #'sprite-name (sprite-list--unused-candidates include-protected))))
+    (unless names
+      (user-error "No unused sprites found"))
+    (when (yes-or-no-p (format "Decommission %d unused sprite(s)? " (length names)))
+      (let ((done (sprite-list--decommission-many names)))
+        (sprite-list-refresh)
+        (message "Decommissioned %d unused sprite(s)" done)
+        done))))
+
+(defun sprite-list-cleanup-unused (&optional action)
+  "Clean up unused and stale sprites according to ACTION.
+ACTION is one of `decommission-stopped', `decommission-and-wipe',
+`wipe-decommissioned', `cleanup-stale', or `full-cleanup'."
+  (interactive
+   (list (intern
+          (sprite--annotated-or-plain-read
+           "Cleanup sprites: "
+           '(("decommission-stopped"  . "Decommission stopped/dead/failed managed sprites")
+             ("decommission-and-wipe" . "Decommission stopped sprites, then wipe all decommissioned")
+             ("wipe-decommissioned"   . "Wipe all decommissioned sprites")
+             ("cleanup-stale"         . "Remove stale state dirs and refused server files")
+             ("full-cleanup"          . "Decommission stopped, wipe decommissioned, and clean stale"))))))
+  (let ((act (or action 'full-cleanup))
+        (decommissioned 0)
+        (wiped 0)
+        (stale-dirs 0)
+        (stale-files 0))
+    (when (memq act '(decommission-stopped decommission-and-wipe full-cleanup))
+      (let ((names (seq-map #'sprite-name (sprite-list--unused-candidates))))
+        (when (and names
+                   (or (not (called-interactively-p 'any))
+                       (yes-or-no-p (format "Decommission %d unused sprite(s)? "
+                                            (length names)))))
+          (setq decommissioned (sprite-list--decommission-many names)))))
+    (when (memq act '(decommission-and-wipe wipe-decommissioned full-cleanup))
+      (let ((targets (sprite--decommissioned-list (sprite-instance-name))))
+        (when (and targets
+                   (or (not (called-interactively-p 'any))
+                       (memq act '(decommission-and-wipe full-cleanup))
+                       (yes-or-no-p (format "Wipe %d decommissioned sprite(s)? "
+                                            (length targets)))))
+          (dolist (full targets)
+            (when (condition-case nil (sprite-wipe full) (error nil))
+              (cl-incf wiped))))))
+    (when (memq act '(cleanup-stale full-cleanup))
+      (let ((res (sprite-cleanup-stale nil)))
+        (setq stale-dirs (length (plist-get res :removed))
+              stale-files (length (plist-get res :stale-server-files)))))
+    (sprite-list-refresh)
+    (message "Sprite cleanup: %d decommissioned, %d wiped, %d stale dir(s), %d stale server file(s)"
+             decommissioned wiped stale-dirs stale-files)))
 
 (defun sprite-list-toggle-decommissioned ()
   "Toggle display of decommissioned sprites in the overview buffer."
@@ -676,6 +958,7 @@ With nil or \"*all*\", clear the daemon filter."
      :inapt-if-not sprite-list--sprite-at-point-p)
     ("d" "Decommission" sprite-list-decommission
      :inapt-if-not sprite-list--sprite-at-point-p)
+    ("x" "Decomm marked" sprite-list-decommission-marked)
     ("r" "Restart"      sprite-list-restart
      :inapt-if-not sprite-list--sprite-at-point-p)
     ("R" "Restart all"  sprite-list-restart-all)
@@ -683,16 +966,26 @@ With nil or \"*all*\", clear the daemon filter."
      :inapt-if-not sprite-list--sprite-at-point-p)
     ("p" "Check/ping"   sprite-list-check
      :inapt-if-not sprite-list--entry-at-point)]
+   ["Mark & Cleanup"
+    ("SPC" "Toggle mark"  sprite-list-toggle-mark
+     :inapt-if-not sprite-list--sprite-at-point-p)
+    ("M" "Mark"           sprite-list-mark
+     :inapt-if-not sprite-list--sprite-at-point-p)
+    ("DEL" "Unmark"       sprite-list-unmark)
+    ("U" "Unmark all"     sprite-list-unmark-all)
+    ("lu" "Mark unused"   sprite-list-mark-unused)
+    ("lx" "Decomm unused" sprite-list-decommission-unused)
+    ("lk" "Cleanup..."    sprite-list-cleanup-unused)
+    ("u"  "Reset"         sprite-list-reset)
+    ("w"  "Wipe one"      sprite-list-wipe)
+    ("lw" "Wipe all"      sprite-list-wipe-decommissioned)]
    ["Filter & View"
     ("lr" "Role filter"     sprite-list-filter-role)
     ("lp" "Daemon filter"   sprite-list-filter-daemon)
     ("ls" "Status filter"   sprite-list-filter-status)
     ("lt" "Tag filter"      sprite-list-filter-tag)
     ("lc" "Clear filters"   sprite-list-clear-filters)
-    ("ld" "Toggle decomm"   sprite-list-toggle-decommissioned)
-    ("u"  "Reset"           sprite-list-reset)
-    ("w"  "Wipe one"        sprite-list-wipe)
-    ("lw" "Wipe all"        sprite-list-wipe-decommissioned)]
+    ("ld" "Toggle decomm"   sprite-list-toggle-decommissioned)]
    ["Navigate"
     ("o" "Open log"       sprite-list-open-log
      :inapt-if-not sprite-list--log-exists-at-point-p)

@@ -1800,5 +1800,100 @@ and `sprite-communication-fallback' is non-nil."
       (should (equal sprite-cli-instance-id "other-instance"))
       (should (null command-line-args-left)))))
 
+(ert-deftest sprite/list-decommission-preserves-cursor-and-view ()
+  "Decommissioning a sprite keeps point on next/previous item without re-snapping."
+  (sprite-test/with-temp-state-dir
+    (sprite-test/with-registry
+      (let* ((s1 (sprite--make :name "work.0.alpha" :idx 0 :parent "work"
+                               :unique-name "alpha" :running-status 'dead))
+             (s2 (sprite--make :name "work.1.beta" :idx 1 :parent "work"
+                               :unique-name "beta" :running-status 'dead))
+             (s3 (sprite--make :name "work.2.gamma" :idx 2 :parent "work"
+                               :unique-name "gamma" :running-status 'dead))
+             (buf (get-buffer-create "*sprite-list-pos-test*")))
+        (unwind-protect
+            (progn
+              (dolist (s (list s1 s2 s3))
+                (sprite--registry-put s)
+                (sprite--ensure-state-dir (sprite-name s)))
+              (cl-letf (((symbol-function 'sprite-instance-name) (lambda () "work"))
+                        ((symbol-function 'sprite-list--query-buffer-count) (lambda (_) nil))
+                        ((symbol-function 'sprite--running-p) (lambda (_) nil))
+                        ((symbol-function 'sprite--list-emacs-processes) (lambda () nil))
+                        ((symbol-function 'sprite--discover-server-endpoints) (lambda () nil))
+                        ((symbol-function 'sprite--discover-other-state-dirs) (lambda () nil))
+                        ((symbol-function 'sprite-stop) #'ignore)
+                        ((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+                (with-current-buffer buf
+                  (sprite-list-mode)
+                  (sprite-list-refresh)
+                  (goto-char (point-min))
+                  (should (search-forward "work.1.beta" nil t))
+                  (beginning-of-line)
+                  ;; Decommission middle entry -> point lands on next entry (gamma).
+                  (sprite-list-decommission)
+                  (should (equal "work.2.gamma"
+                                 (sprite-name (sprite-list--entry-at-point))))
+                  ;; Decommission last entry -> point lands on previous entry (alpha).
+                  (sprite-list-decommission)
+                  (should (equal "work.0.alpha"
+                                 (sprite-name (sprite-list--entry-at-point)))))))
+          (when (buffer-live-p buf)
+            (kill-buffer buf)))))))
+
+(ert-deftest sprite/list-mark-unused-and-cleanup ()
+  "Sprite list supports marking, bulk decommissioning, and cleanup of unused sprites."
+  (sprite-test/with-temp-state-dir
+    (sprite-test/with-registry
+      (let* ((live (sprite--make :name "work.0.live" :idx 0 :parent "work"
+                                 :unique-name "live" :running-status 'running))
+             (dead1 (sprite--make :name "work.1.dead1" :idx 1 :parent "work"
+                                  :unique-name "dead1" :running-status 'dead))
+             (dead2 (sprite--make :name "work.2.dead2" :idx 2 :parent "work"
+                                  :unique-name "dead2" :running-status 'failed))
+             (ded (sprite--make :name "work.3.ded" :idx 3 :parent "work"
+                                :unique-name "ded" :running-status 'dead
+                                :tags '(dedicated)))
+             (buf (get-buffer-create "*sprite-list-cleanup-test*")))
+        (unwind-protect
+            (progn
+              (dolist (s (list live dead1 dead2 ded))
+                (sprite--registry-put s)
+                (sprite--ensure-state-dir (sprite-name s)))
+              (cl-letf (((symbol-function 'sprite-instance-name) (lambda () "work"))
+                        ((symbol-function 'sprite-list--query-buffer-count) (lambda (_) nil))
+                        ((symbol-function 'sprite--running-p)
+                         (lambda (full) (equal full "work.0.live")))
+                        ((symbol-function 'sprite--list-emacs-processes) (lambda () nil))
+                        ((symbol-function 'sprite--discover-server-endpoints) (lambda () nil))
+                        ((symbol-function 'sprite--discover-other-state-dirs) (lambda () nil))
+                        ((symbol-function 'sprite-stop) #'ignore)
+                        ((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+                (with-current-buffer buf
+                  (sprite-list-mode)
+                  (sprite-list-refresh)
+                  ;; Mark unused marks dead1 and dead2, skipping live and dedicated.
+                  (should (= 2 (sprite-list-mark-unused)))
+                  (should (map-elt sprite-list--marked "work.1.dead1"))
+                  (should (map-elt sprite-list--marked "work.2.dead2"))
+                  (should-not (map-elt sprite-list--marked "work.0.live"))
+                  (should-not (map-elt sprite-list--marked "work.3.ded"))
+                  ;; Decommission marked -> removes dead1 and dead2, leaves live and ded.
+                  (should (= 2 (sprite-list-decommission-marked)))
+                  (should (sprite--decommissioned-p "work.1.dead1"))
+                  (should (sprite--decommissioned-p "work.2.dead2"))
+                  (should-not (sprite--decommissioned-p "work.0.live"))
+                  (should-not (sprite--decommissioned-p "work.3.ded"))
+                  ;; Cleanup wipes decommissioned sprites cleanly.
+                  (sprite-list-cleanup-unused 'wipe-decommissioned)
+                  (should-not (file-exists-p (sprite-state-directory :full-name "work.1.dead1")))
+                  (should-not (file-exists-p (sprite-state-directory :full-name "work.2.dead2")))
+                  ;; Prefix arg marks stopped dedicated sprite too.
+                  (should (= 1 (sprite-list-mark-unused t)))
+                  (should (= 1 (sprite-list-decommission-unused t)))
+                  (should (sprite--decommissioned-p "work.3.ded")))))
+          (when (buffer-live-p buf)
+            (kill-buffer buf)))))))
+
 (provide 'test-sprite)
 ;;; test-sprite.el ends here
