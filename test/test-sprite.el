@@ -544,20 +544,21 @@ and `sprite-communication-fallback' is non-nil."
           (when (buffer-live-p buf) (kill-buffer buf)))))))
 
 (ert-deftest sprite/build-list-entry-structure ()
-  "build-list-entry returns (STRUCT VECTOR) with 7 columns: # Def Name Uptime Buffers Last-Seen Spawned-By."
+  "build-list-entry returns (STRUCT VECTOR) with 8 columns."
   (cl-letf (((symbol-function 'sprite-list--query-buffer-count) (lambda (_) nil))
             ((symbol-function 'sprite--decommissioned-p) (lambda (_) nil)))
     (let ((s (sprite--make :name "work.0.render" :idx 0
                            :parent "work" :unique-name "render"
-                           :spawned-by "scratch")))
+                           :tags '(pool) :spawned-by "scratch")))
       (let* ((entry (sprite-list--build-list-entry s))
              (id (car entry))
              (vec (cadr entry)))
         (should (sprite-p id))
-        (should (= 7 (length vec)))
+        (should (= 8 (length vec)))
         (should (equal "0" (aref vec 0)))
         (should (equal "work.0.render" (aref vec 2)))
-        (should (equal "scratch" (aref vec 6)))))))
+        (should (equal "pool" (aref vec 6)))
+        (should (equal "scratch" (aref vec 7)))))))
 
 (ert-deftest sprite/build-list-entry-uptime-nil-when-no-start ()
   (cl-letf (((symbol-function 'sprite-list--query-buffer-count) (lambda (_) nil)))
@@ -1119,7 +1120,9 @@ and `sprite-communication-fallback' is non-nil."
       ;; Real sprite already in registry (simulate discovered/live)
       (sprite--registry-put (sprite--make :name "work.0.render" :idx 0
                                           :parent "work" :unique-name "render"))
-      (sprite-defs-activate)
+      (cl-letf (((symbol-function 'sprite--running-p) (lambda (_) t))
+                ((symbol-function 'sprite--decommissioned-p) (lambda (_) nil)))
+        (sprite-defs-activate))
       ;; Provisional entry removed
       (should (null (sprite--registry-get "work.render")))
       ;; Real entry promoted: startup copied

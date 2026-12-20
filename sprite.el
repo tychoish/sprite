@@ -52,6 +52,37 @@
 (defconst sprite--state-subdir "sprite"
   "Subdirectory name under the state path where sprite state lives.")
 
+(defconst sprite--instances-directory "instances"
+  "Subdirectory under `sprite-state-root' for directory-layout instances.")
+
+(defconst sprite--workers-directory "workers"
+  "Subdirectory under a controller root containing worker directories.")
+
+(defconst sprite--instance-state-directory "state"
+  "Subdirectory under an instance root for package state files.")
+
+(defconst sprite--instance-daemon-directory "daemon"
+  "Subdirectory under a worker root for daemon metadata and markers.")
+
+(defconst sprite--instance-config-directory "config"
+  "Subdirectory under a worker root for owned generated configuration.")
+
+(defconst sprite--instance-root-env "SPRITE_INSTANCE_DIRECTORY"
+  "Environment variable propagating a spawned worker's instance root.")
+
+(defconst sprite--state-layout-env "SPRITE_STATE_LAYOUT"
+  "Environment variable propagating `sprite-state-layout' to children.")
+
+(defcustom sprite-state-layout 'flat
+  "Storage layout for instance and worker state.
+When `flat' (the default), state files live directly under
+`sprite-state-root' with host and instance prefixes.
+When `directory', each instance owns a dedicated directory hierarchy
+under `state/instances/<host>/<controller[-user]>/'."
+  :type '(choice (const :tag "Flat (host-instance prefixes)" flat)
+                 (const :tag "Directory (per-instance directories)" directory))
+  :group 'sprite)
+
 (defvar sprite-instance-id nil
   "Name of the running Emacs instance.
 Set by `sprite-set-up-instance-name' at startup.")
@@ -61,6 +92,12 @@ Set by `sprite-set-up-instance-name' at startup.")
 
 (defvar sprite-cli-instance-id nil
   "CLI-specified instance name; set from --id command-line arguments.")
+
+(defvar sprite--established-instance-root nil
+  "Established instance root directory for this process, or nil.")
+
+(defvar sprite--established-state-layout nil
+  "Established state layout symbol for this process, or nil.")
 
 (defun sprite-resolve-instance-id ()
   "Return the current Emacs instance ID.
@@ -97,19 +134,189 @@ chain must be re-evaluated."
           (sprite-system-name))
         (sprite-instance-name)))
 
+(defun sprite--symlink-home-p ()
+  "Return non-nil when `user-emacs-directory' is a symbolic link."
+  (or (file-symlink-p user-emacs-directory)
+      (file-symlink-p (directory-file-name user-emacs-directory))))
+
+(defun sprite--include-user-p ()
+  "Return non-nil when state names should include the user login name."
+  (or (equal "root" user-login-name)
+      (sprite--symlink-home-p)))
+
+(defun sprite--validate-path-segment (segment label)
+  "Validate that SEGMENT is a safe single path component for LABEL."
+  (unless (and (stringp segment)
+               (not (string-empty-p segment))
+               (not (member segment '("." "..")))
+               (not (string-match-p "[/\\\0]" segment)))
+    (user-error "Invalid %s: %S" label segment))
+  segment)
+
+(defun sprite--validate-relative-state-path (path)
+  "Validate that PATH is a safe relative state path, preserving trailing slash."
+  (unless (and (stringp path)
+               (not (string-empty-p path))
+               (not (file-remote-p path))
+               (not (file-name-absolute-p path))
+               (not (string-match-p "[\\\0]" path)))
+    (user-error "Invalid relative state path: %S" path))
+  (let* ((trimmed (if (string-suffix-p "/" path)
+                      (substring path 0 -1)
+                    path))
+         (parts (and (not (string-empty-p trimmed))
+                     (split-string trimmed "/"))))
+    (unless (and parts
+                 (seq-every-p (lambda (part)
+                                (and (not (string-empty-p part))
+                                     (not (member part '("." "..")))))
+                              parts))
+      (user-error "Invalid relative state path: %S" path)))
+  path)
+
+(defun sprite--canonical-containment-p (path root)
+  "Return non-nil when PATH is lexically and canonically contained in ROOT."
+  (let* ((root-dir (file-name-as-directory (expand-file-name root)))
+         (root-clean (directory-file-name root-dir))
+         (target (expand-file-name path))
+         (target-dir (file-name-as-directory target)))
+    (when (and (string-prefix-p root-dir target-dir)
+               (not (file-symlink-p root-clean)))
+      (let* ((true-root (file-name-as-directory (file-truename root-dir)))
+             (probe (directory-file-name target))
+             (ok t))
+        (while (and ok probe
+                    (string-prefix-p root-dir (file-name-as-directory probe)))
+          (when (file-exists-p probe)
+            (let ((true-probe (file-name-as-directory (file-truename probe))))
+              (unless (and (not (file-symlink-p probe))
+                           (string-prefix-p true-root true-probe))
+                (setq ok nil))))
+          (let ((parent (directory-file-name (file-name-directory probe))))
+            (setq probe (unless (equal parent probe) parent))))
+        ok))))
+
+(defun sprite--validate-instance-directory (dir)
+  "Validate explicit instance directory DIR and return it with trailing slash."
+  (unless (and (stringp dir)
+               (not (string-empty-p dir))
+               (not (file-remote-p dir))
+               (file-name-absolute-p dir)
+               (not (string-match-p "[\\\0]" dir))
+               (not (member ".." (split-string dir "/")))
+               (not (member "." (split-string dir "/"))))
+    (user-error "Invalid instance directory: %S" dir))
+  (let ((clean (directory-file-name (expand-file-name dir))))
+    (when (file-symlink-p clean)
+      (user-error "Instance directory must not be a symlink: %s" dir))
+    (unless (sprite--canonical-containment-p clean (sprite-state-root))
+      (user-error "Instance directory escapes state root: %s" dir))
+    (file-name-as-directory clean)))
+
+(defun sprite--effective-state-layout ()
+  "Return the active state layout symbol (`flat' or `directory')."
+  (cond
+   (sprite--established-state-layout sprite--established-state-layout)
+   ((let ((env-root (getenv sprite--instance-root-env)))
+      (and env-root (not (string-empty-p env-root))))
+    'directory)
+   ((let ((env-layout (getenv sprite--state-layout-env)))
+      (pcase env-layout
+        ("directory" 'directory)
+        ("flat" 'flat)
+        ((or 'nil "") nil)
+        (_ (user-error "Invalid %s: %S" sprite--state-layout-env env-layout)))))
+   ((memq sprite-state-layout '(flat directory))
+    sprite-state-layout)
+   (t (user-error "Invalid `sprite-state-layout': %S" sprite-state-layout))))
+
+(defun sprite--instance-dir-segment (instance)
+  "Return directory segment for top-level INSTANCE, adding user when needed."
+  (sprite--validate-path-segment instance "instance name")
+  (if (sprite--include-user-p)
+      (format "%s-%s" instance
+              (sprite--validate-path-segment user-login-name "user login name"))
+    instance))
+
+(defun sprite--controller-root (&optional controller)
+  "Return the controller instance root directory for CONTROLLER."
+  (let ((host (sprite--validate-path-segment
+               (car (sprite-conf-host-and-instance)) "host name"))
+        (ctrl (sprite--instance-dir-segment
+               (or controller (cadr (sprite-conf-host-and-instance))))))
+    (file-name-as-directory
+     (file-name-concat (sprite-state-root)
+                       sprite--instances-directory
+                       host
+                       ctrl))))
+
+(defun sprite-instance-root (&optional full-name)
+  "Return the owned root directory for FULL-NAME, or the current instance.
+When FULL-NAME is nil, honors an established root or environment
+`SPRITE_INSTANCE_DIRECTORY' before resolving from host and instance ID."
+  (let ((own-id (cadr (sprite-conf-host-and-instance))))
+    (cond
+     ((null full-name)
+      (or sprite--established-instance-root
+          (when-let* ((env-root (getenv sprite--instance-root-env))
+                      ((not (string-empty-p env-root))))
+            (sprite--validate-instance-directory env-root))
+          (if-let* ((parts (sprite--parse-full-name own-id)))
+              (file-name-as-directory
+               (file-name-concat (sprite--controller-root (car parts))
+                                 sprite--workers-directory
+                                 (sprite--validate-path-segment own-id "sprite name")))
+            (sprite--controller-root own-id))))
+     ((and sprite--established-instance-root (equal full-name own-id))
+      sprite--established-instance-root)
+     (t
+      (sprite--validate-path-segment full-name "instance name")
+      (if-let* ((parts (sprite--parse-full-name full-name)))
+          (file-name-as-directory
+           (file-name-concat (sprite--controller-root (car parts))
+                             sprite--workers-directory
+                             full-name))
+        (sprite--controller-root full-name))))))
+
+(defun sprite-instance-state-directory (&optional full-name)
+  "Return the `state/' directory for FULL-NAME or the current instance."
+  (file-name-as-directory
+   (file-name-concat (sprite-instance-root full-name)
+                     sprite--instance-state-directory)))
+
+(defun sprite-instance-daemon-directory (&optional full-name)
+  "Return the `daemon/' directory for FULL-NAME or the current instance."
+  (file-name-as-directory
+   (file-name-concat (sprite-instance-root full-name)
+                     sprite--instance-daemon-directory)))
+
+(defun sprite-instance-config-directory (&optional full-name)
+  "Return the `config/' directory for FULL-NAME or the current instance."
+  (file-name-as-directory
+   (file-name-concat (sprite-instance-root full-name)
+                     sprite--instance-config-directory)))
+
+(defun sprite-instance-config-file (name &optional full-name)
+  "Return owned generated config file path for relative NAME under FULL-NAME."
+  (sprite--validate-relative-state-path name)
+  (let* ((cfg-dir (sprite-instance-config-directory full-name))
+         (path (file-name-concat cfg-dir name)))
+    (unless (sprite--canonical-containment-p path cfg-dir)
+      (user-error "Config path escapes owned config directory: %s" name))
+    path))
+
 (defun sprite-state-file-prefix (name)
   "Return the instance-scoped filename prefix for NAME.
 Produces HOSTNAME-INSTANCE-NAME[-USERNAME] where USERNAME is included
 only when running as root or under a symlinked `user-emacs-directory'."
   (let* ((host-and-instance (sprite-conf-host-and-instance))
-         (host (nth 0 host-and-instance))
-         (instance (nth 1 host-and-instance)))
+         (host (sprite--validate-path-segment (nth 0 host-and-instance) "host name"))
+         (instance (sprite--validate-path-segment (nth 1 host-and-instance) "instance name")))
     (string-join
      (seq-filter #'identity
                  (list host instance name
-                       (when (or (equal "root" user-login-name)
-                                 (file-symlink-p user-emacs-directory))
-                         user-login-name)))
+                       (when (sprite--include-user-p)
+                         (sprite--validate-path-segment user-login-name "user login name"))))
      "-")))
 
 ;;;###autoload
@@ -123,9 +330,16 @@ so it suits shared files such as the package quickstart."
 ;;;###autoload
 (defun sprite-state-path (name)
   "Return full state-directory path for NAME, scoped to host and instance."
-  (file-name-concat
-   (sprite-state-root)
-   (sprite-state-file-prefix name)))
+  (sprite--validate-relative-state-path name)
+  (if (eq (sprite--effective-state-layout) 'directory)
+      (let* ((state-dir (sprite-instance-state-directory))
+             (path (file-name-concat state-dir name)))
+        (unless (sprite--canonical-containment-p path state-dir)
+          (user-error "State path escapes owned state directory: %s" name))
+        path)
+    (file-name-concat
+     (sprite-state-root)
+     (sprite-state-file-prefix name))))
 
 ;;;; Identity
 
@@ -173,14 +387,22 @@ the raw instance id for top-level instances."
 
 (cl-defun sprite-state-directory (&key full-name)
   "Return state directory for sprite FULL-NAME, or sprite root if nil."
-  (let ((base (file-name-as-directory (sprite-state-path sprite--state-subdir))))
-    (if full-name
-        (file-name-concat base full-name)
-      base)))
+  (when full-name
+    (sprite--validate-path-segment full-name "sprite name"))
+  (if (eq (sprite--effective-state-layout) 'directory)
+      (if full-name
+          (directory-file-name (sprite-instance-daemon-directory full-name))
+        (file-name-as-directory
+         (file-name-concat (sprite-instance-root) sprite--workers-directory)))
+    (let ((base (file-name-as-directory (sprite-state-path sprite--state-subdir))))
+      (if full-name
+          (file-name-concat base full-name)
+        base))))
 
 (cl-defun sprite-conf-state-path (name &key full-name)
   "Return path for NAME within FULL-NAME's state directory.
 If FULL-NAME is nil, returns path under the sprite root."
+  (sprite--validate-relative-state-path name)
   (file-name-concat (sprite-state-directory :full-name full-name) name))
 
 

@@ -81,6 +81,9 @@ One of nil (all), `managed', `daemons', `sprites', or `external'.")
 (defvar-local sprite-list--filter-status nil
   "Status filter in `sprite-list-mode': nil (all), `running', or `stopped'.")
 
+(defvar-local sprite-list--filter-tag nil
+  "Tag filter in `sprite-list-mode', or nil for all.")
+
 (defun sprite-list--decommissioned-entry-p (s)
   "Return non-nil if entry S represents a decommissioned sprite."
   (or (eq (sprite-running-status s) 'decommissioned)
@@ -105,7 +108,11 @@ One of nil (all), `managed', `daemons', `sprites', or `external'.")
          (pcase sprite-list--filter-status
            ('running (eq (sprite-running-status s) 'running))
            ('stopped (not (eq (sprite-running-status s) 'running)))
-           (_ t)))))
+           (_ t))
+         (or (null sprite-list--filter-tag)
+             (pcase sprite-list--filter-tag
+               ('pool-eligible (sprite-pool-eligible-p s))
+               (tag (memq tag (sprite-tags s))))))))
 
 (defun sprite-list--update-mode-name ()
   "Update `mode-name' to reflect any active overview filters."
@@ -116,6 +123,8 @@ One of nil (all), `managed', `daemons', `sprites', or `external'.")
       (push (format "daemon:%s" sprite-list--filter-daemon) parts))
     (when sprite-list--filter-status
       (push (format "status:%s" sprite-list--filter-status) parts))
+    (when sprite-list--filter-tag
+      (push (format "tag:%s" sprite-list--filter-tag) parts))
     (when sprite-list--show-decommissioned
       (push "+decomm" parts))
     (setq mode-name
@@ -123,6 +132,12 @@ One of nil (all), `managed', `daemons', `sprites', or `external'.")
               (format "sprite[%s]" (string-join (nreverse parts) " "))
             "sprite"))
     (force-mode-line-update)))
+
+(defun sprite-list--format-tags (s)
+  "Format tag list on sprite struct S for display."
+  (if-let* ((tags (sprite-tags s)))
+      (mapconcat #'symbol-name tags ",")
+    ""))
 
 (defun sprite-list--build-list-entry (s)
   "Build a `tabulated-list' entry for sprite struct S."
@@ -146,6 +161,9 @@ One of nil (all), `managed', `daemons', `sprites', or `external'.")
               (status-col (cond
                            (provisional (format "(pending %s)" (sprite-startup s)))
                            (decommissioned (propertize "(decommissioned)" 'face 'shadow))
+                           ((sprite-suspended s) (propertize "(suspended)" 'face 'shadow))
+                           ((eq (sprite-running-status s) 'starting) "(starting)")
+                           ((eq (sprite-running-status s) 'failed) "(failed)")
                            ((eq (sprite-running-status s) 'dead)
                             (propertize "(stopped)" 'face 'shadow))
                            (t (sprite--format-uptime uptime)))))
@@ -162,6 +180,7 @@ One of nil (all), `managed', `daemons', `sprites', or `external'.")
                 (if (stringp buffers) buffers
                   (number-to-string buffers))
                 (sprite--format-uptime last-seen)
+                (sprite-list--format-tags s)
                 spawned-by)))))))
 
 (defun sprite-list--build-external-entry (s)
@@ -200,6 +219,7 @@ One of nil (all), `managed', `daemons', `sprites', or `external'.")
            status-col
            "—"
            seen-col
+           (sprite-list--format-tags s)
            by-col))))
 
 (defun sprite-list--build-parent-entry (&optional self-struct)
@@ -226,6 +246,7 @@ Optional SELF-STRUCT supplies pre-populated metadata."
            (sprite--format-uptime uptime)
            (number-to-string buffers)
            "(self)"
+           ""
            "system"))))
 
 (defconst sprite-list--buffer-name "*sprite-list*"
@@ -241,7 +262,10 @@ Optional SELF-STRUCT supplies pre-populated metadata."
     (define-key map (kbd "l r") #'sprite-list-filter-role)
     (define-key map (kbd "l p") #'sprite-list-filter-daemon)
     (define-key map (kbd "l s") #'sprite-list-filter-status)
+    (define-key map (kbd "l t") #'sprite-list-filter-tag)
     (define-key map (kbd "l c") #'sprite-list-clear-filters)
+    (define-key map (kbd "+") #'sprite-list-tag)
+    (define-key map (kbd "-") #'sprite-list-untag)
     (define-key map (kbd "u") #'sprite-list-reset)
     (define-key map (kbd "w") #'sprite-list-wipe)
     (define-key map (kbd "l w") #'sprite-list-wipe-decommissioned)
@@ -272,6 +296,7 @@ Optional SELF-STRUCT supplies pre-populated metadata."
          '("Uptime"    16  nil)
          '("Buffers"    7  nil)
          '("Last Seen" 12  nil)
+         '("Tags"      16  nil)
          '("Spawned By" 20 nil)))
   (setq tabulated-list-sort-key '("Name" . nil))
   (tabulated-list-init-header))
@@ -341,6 +366,10 @@ otherwise make it impossible for tests to mock via `cl-letf')."
                          (format-time-string "%F %T" (sprite-last-contact s))
                        "—")))
       (princ (format "  Status:       %s\n" (or (sprite-running-status s) "unknown")))
+      (princ (format "  Tags:         %s\n" (if (sprite-tags s)
+                                               (mapconcat #'symbol-name (sprite-tags s) ", ")
+                                             "(none)")))
+      (princ (format "  Suspended:    %s\n" (if (sprite-suspended s) "yes" "no")))
       (princ (format "  Spawned by:   %s\n" (or (sprite-spawned-by s) "—")))
       (princ (format "  Backend:      %s\n" sprite-communication-backend)))
     (when-let* ((buf (get-buffer buf-name)))
@@ -586,12 +615,52 @@ With nil or \"*all*\", clear the daemon filter."
   (sprite-list-refresh)
   (message "Status filter: %s" (or sprite-list--filter-status "all")))
 
+(defun sprite-list-filter-tag (&optional tag)
+  "Filter the overview buffer by TAG symbol (or `all', `pool-eligible')."
+  (interactive
+   (list (intern
+          (sprite--annotated-or-plain-read
+           "Filter tag: "
+           '(("all"           . "All sprites")
+             ("pool-eligible" . "Sprites usable for pool/fleet/future")
+             ("pool"          . "Tagged pool")
+             ("fleet"         . "Tagged fleet")
+             ("future"        . "Tagged future")
+             ("dedicated"     . "Tagged dedicated")
+             ("interactive"   . "Tagged interactive")
+             ("agentic"       . "Tagged agentic"))))))
+  (setq sprite-list--filter-tag (if (memq tag '(nil all)) nil tag))
+  (sprite-list-refresh)
+  (message "Tag filter: %s" (or sprite-list--filter-tag "all")))
+
+(defun sprite-list-tag ()
+  "Add tags to the managed sprite at point."
+  (interactive)
+  (let* ((s (sprite-list--sprite-at-point))
+         (tags (sprite--read-tag-list "Add tags: ")))
+    (apply #'sprite-tag (sprite-name s) tags)
+    (sprite-list-refresh)))
+
+(defun sprite-list-untag ()
+  "Remove tags from the managed sprite at point."
+  (interactive)
+  (let* ((s (sprite-list--sprite-at-point))
+         (cur (sprite-tags s)))
+    (unless cur
+      (user-error "Sprite %s has no tags" (sprite-name s)))
+    (let ((drop (sprite--normalize-tags
+                 (completing-read-multiple "Remove tags: "
+                                           (seq-map #'symbol-name cur)))))
+      (apply #'sprite-untag (sprite-name s) drop)
+      (sprite-list-refresh))))
+
 (defun sprite-list-clear-filters ()
-  "Clear all role, daemon, and status filters in the overview buffer."
+  "Clear all role, daemon, status, and tag filters in the overview buffer."
   (interactive)
   (setq sprite-list--filter-role nil
         sprite-list--filter-daemon nil
-        sprite-list--filter-status nil)
+        sprite-list--filter-status nil
+        sprite-list--filter-tag nil)
   (sprite-list-refresh)
   (message "Cleared sprite-list filters"))
 
@@ -601,6 +670,10 @@ With nil or \"*all*\", clear the daemon filter."
   [["Sprite"
     ("c" "Create"       sprite-list-create)
     ("S" "Start N..."   sprite-list-start-sprites)
+    ("+" "Add tag"      sprite-list-tag
+     :inapt-if-not sprite-list--sprite-at-point-p)
+    ("-" "Remove tag"   sprite-list-untag
+     :inapt-if-not sprite-list--sprite-at-point-p)
     ("d" "Decommission" sprite-list-decommission
      :inapt-if-not sprite-list--sprite-at-point-p)
     ("r" "Restart"      sprite-list-restart
@@ -614,6 +687,7 @@ With nil or \"*all*\", clear the daemon filter."
     ("lr" "Role filter"     sprite-list-filter-role)
     ("lp" "Daemon filter"   sprite-list-filter-daemon)
     ("ls" "Status filter"   sprite-list-filter-status)
+    ("lt" "Tag filter"      sprite-list-filter-tag)
     ("lc" "Clear filters"   sprite-list-clear-filters)
     ("ld" "Toggle decomm"   sprite-list-toggle-decommissioned)
     ("u"  "Reset"           sprite-list-reset)

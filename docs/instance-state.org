@@ -69,13 +69,29 @@ The installed Projectile version may use a different historical filename;
 check its variable definitions before adding a mapping for an old name.
 
 Call =sprite-state-configure= before activating consumers, including
-package initialization that may create plans.  Enabling the state mode in
-a later startup batch only redirects subsequent writes.  Configure now
-creates parent directories for every selected mapping, including nested
-paths.  Changing paths does not move or merge existing state.  Preserve
-old plans and histories until their contents have been reconciled with
-the appropriate instance.  Test subprocesses need temporary state roots
-or explicit temporary persistence paths as well.
+package initialization that may create plans.  In a full configuration
+like =~/.emacs.d/init.el=, divide startup into two explicit phases:
+
+1. *Early path phase* (before quickstart or =package-activate-all=):
+   minimally activate the installed =sprite= prerequisite, resolve CLI
+   =--id= / daemon identity before caching, call
+   =sprite-state-initialize-root= (importing =SPRITE_INSTANCE_DIRECTORY=
+   or site layout policy), then call =sprite-state-configure= and
+   =sprite-state-set-up-custom-file=.  Do not start persistence timers or
+   restore desktops here.  Missing =sprite= fails visibly before consumers
+   write; initial cold installation installs =sprite= first.
+2. *Late lifecycle phase* (startup operations batch): enable
+   =sprite-state-global-mode=, restore desktops via
+   =sprite-state-start-desktop=, enable =sprite-mode=, and optionally
+   enable =sprite-pool-mode= in controllers.
+
+Enabling the state mode in a later startup batch only redirects
+subsequent writes.  Configure creates parent directories for every
+selected mapping, including nested paths.  Changing paths does not move
+or merge existing state.  Preserve old plans and histories until their
+contents have been reconciled with the appropriate instance.  Test
+subprocesses need temporary state roots or explicit temporary
+persistence paths as well.
 
 * Review stale locks
 
@@ -108,27 +124,49 @@ marker-only daemon directories and refused TCP server connections.
 the instance is stopped; it does not enumerate every package state file
 that the child wrote under its own instance prefix.
 
-* Worker storage and availability
+* Worker storage, tagging, and pool availability
 
-Package state currently uses host and instance prefixes in a shared
-=state/= directory.  Daemon metadata already has per-worker directories
-under the controller's sprite root.  A directory layout option would need
-to place all child package state beneath a worker-owned root, pass that
-root to the child at startup, and retain a way to discover existing
-prefixed state.  Desktop filenames and lock names must resolve through
-the same layout.  Wiping a worker could then review and remove its state
-and generated configuration together, while retaining shared init files.
+=sprite-state-layout= defaults to ='flat= (host-instance prefixed files
+under =state/=).  Setting =sprite-state-layout= to ='directory= isolates
+controller and worker mutable state beneath:
 
-=sprite-define= declares named workers for synchronous or idle startup.
-=sprite-get-or-create-next= starts a worker on demand if none is free,
-subject to =sprite-max-count=.  These do not provide ongoing supervision
-of a minimum running count.  Definition activation currently promotes a
-matching registry entry without verifying that its daemon is alive.
-A reconciliation mechanism should probe liveness, restart stopped
-declared workers with their existing identity, exclude decommissioned
-workers, and create workers until the configured minimum is satisfied.
-Run it only in controllers, with bounded retries after startup failures;
-workers should not recursively maintain pools of their own.
+#+begin_src text
+state/instances/<host>/<controller[-user]>/
+  state/
+  workers/<worker-full-name>/
+    state/
+    daemon/
+    config/
+#+end_src
+
+Parent and child resolve the exact same root via =sprite-instance-root=,
+propagated across spawns through =SPRITE_INSTANCE_DIRECTORY= and
+=SPRITE_STATE_LAYOUT= without changing =user-emacs-directory=.  Owned
+generated config files live exclusively in =config/= and can be loaded
+safely with =sprite-state-load-owned-config=.  =sprite-wipe-preview= and
+=sprite-wipe= (=:dry-run t= / =:report t=) review owned =state/=,
+=config/=, and =daemon/= artifacts (including manifest records), verify
+stopped/decommissioned status at execution time, refuse symlinks, and
+leave shared config and unknown artifacts untouched.
+
+Sprites can carry role tags (=sprite-tag=, =sprite-untag=,
+=sprite-set-tags=, and =:tags= on =sprite-create= / =sprite-define=).
+Tags in =sprite-pool-tags= (=pool=, =fleet=, =future=) mark pool/fleet
+workers, while =sprite-dedicated-tags= (=dedicated=, =interactive=,
+=agentic=) exclude a sprite from automatic pool/fleet/future acquisition.
+Set =sprite-pool-require-tag= non-nil to restrict pool/fleet selection
+strictly to explicitly pool-tagged sprites.
+
+=sprite-ensure-running= recovers a stopped named sprite with its existing
+identity and root while sharing in-flight start reservations and never
+stopping a live daemon.  Explicit =sprite-stop= marks a worker suspended
+until =sprite-resume= or =sprite-ensure-running= runs.  In controllers,
+enabling =sprite-pool-mode= runs bounded =sprite-pool-reconcile= passes to
+maintain =sprite-min-count= ready pool workers (bounded by
+=sprite-max-count= and capped exponential retry backoff); worker instances
+(=sprite-worker-p=) ignore pool supervision to prevent recursive pools.
+Inspect pool and worker state with =sprite-pool-status= and
+=sprite-fleet-diagnostics=.
 
 * Site Configuration
 

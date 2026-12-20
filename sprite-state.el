@@ -385,16 +385,110 @@ Return the first error after attempting every cleanup operation."
 (declare-function sprite-desktop--disable-hooks "sprite-desktop" ())
 (declare-function sprite-desktop--enable-hooks "sprite-desktop" ())
 
+(defvar sprite-state--established-state-root nil
+  "State root directory captured when `sprite-state-initialize-root' ran.")
+
+(defun sprite-state--owned-manifest-file (&optional full-name)
+  "Return the ownership manifest path for FULL-NAME or the current instance."
+  (when (eq (sprite--effective-state-layout) 'directory)
+    (file-name-concat (sprite-instance-daemon-directory full-name)
+                      "manifest.eld")))
+
+(defun sprite-state--record-owned-paths (paths &optional kind)
+  "Record relative state PATHS under KIND (`state' or `config') in manifest."
+  (when-let* ((manifest (sprite-state--owned-manifest-file)))
+    (let* ((key (or kind 'state))
+           (existing (when (file-exists-p manifest)
+                       (ignore-errors
+                         (with-temp-buffer
+                           (insert-file-contents manifest)
+                           (read (current-buffer))))))
+           (cur (plist-get existing key))
+           (updated (seq-uniq (append cur (ensure-list paths)) #'equal))
+           (next (plist-put (copy-sequence existing) key updated)))
+      (make-directory (file-name-directory manifest) t)
+      (with-temp-file manifest
+        (prin1 next (current-buffer))
+        (insert "\n")))))
+
+;;;###autoload
+(cl-defun sprite-state-initialize-root (&key root layout)
+  "Establish the instance state layout and root once for this process.
+Optional LAYOUT overrides `SPRITE_STATE_LAYOUT' and `sprite-state-layout'.
+Optional ROOT overrides `SPRITE_INSTANCE_DIRECTORY' under `directory'
+layout.  Repeated calls with the exact same layout and root are
+idempotent; attempts to switch layout or root signal a `user-error'."
+  (let* ((env-root (let ((v (getenv sprite--instance-root-env)))
+                     (and v (not (string-empty-p v)) v)))
+         (env-layout (let ((v (getenv sprite--state-layout-env)))
+                       (pcase v
+                         ("directory" 'directory)
+                         ("flat" 'flat)
+                         ((or 'nil "") nil)
+                         (_ (user-error "Invalid %s: %S"
+                                        sprite--state-layout-env v)))))
+         (chosen-layout (or layout
+                            (when (or root env-root) 'directory)
+                            env-layout
+                            sprite-state-layout)))
+    (unless (memq chosen-layout '(flat directory))
+      (user-error "Invalid `sprite-state-layout': %S" chosen-layout))
+    (when (and (eq chosen-layout 'flat) (or root env-root))
+      (user-error "Cannot bind directory root under flat layout"))
+    (let ((resolved-root
+           (if (eq chosen-layout 'directory)
+               (sprite--validate-instance-directory
+                (or root env-root (sprite-instance-root)))
+             (sprite-state-root))))
+      (when (or sprite--established-state-layout
+                sprite--established-instance-root
+                sprite-state--established-state-root)
+        (let ((same-layout (eq sprite--established-state-layout chosen-layout))
+              (same-root (if (eq chosen-layout 'directory)
+                             (equal sprite--established-instance-root resolved-root)
+                           (equal sprite-state--established-state-root resolved-root))))
+          (unless (and same-layout same-root)
+            (user-error "Instance state root is already established; changing root requires restart"))))
+      (setq sprite--established-state-layout chosen-layout
+            sprite-state--established-state-root (sprite-state-root)
+            sprite--established-instance-root
+            (when (eq chosen-layout 'directory) resolved-root))
+      (list :layout chosen-layout :root resolved-root))))
+
+;;;###autoload
+(defun sprite-state-load-owned-config (name)
+  "Load generated config NAME strictly from this instance's `config/' dir.
+Returns non-nil if loaded, nil if the file does not exist or layout is
+not `directory'.  Signals `user-error' if NAME or its target escapes
+the owned config directory."
+  (when (eq (sprite--effective-state-layout) 'directory)
+    (let* ((cfg-dir (sprite-instance-config-directory))
+           (path (sprite-instance-config-file name)))
+      (when (file-exists-p path)
+        (when (file-symlink-p path)
+          (user-error "Owned config file must not be a symlink: %s" path))
+        (unless (and (file-regular-p path)
+                     (sprite--canonical-containment-p
+                      (file-truename path) (file-truename cfg-dir)))
+          (user-error "Config file escapes owned config directory: %s" path))
+        (load path nil t)
+        path))))
+
 ;;;###autoload
 (defun sprite-state-configure ()
   "Apply selected instance state mappings and optional lock policy.
 Create parent directories for the selected paths before consumers write.
 Call before consumers initialize.  This does not load optional packages."
-  (seq-do (lambda (mapping)
-            (let ((path (sprite-state-path (cdr mapping))))
-              (make-directory (file-name-directory path) t)
-              (set-default (car mapping) path)))
-          sprite-state-mappings)
+  (let (recorded)
+    (seq-do (lambda (mapping)
+              (let ((rel (cdr mapping))
+                    (path (sprite-state-path (cdr mapping))))
+                (make-directory (file-name-directory path) t)
+                (set-default (car mapping) path)
+                (push rel recorded)))
+            sprite-state-mappings)
+    (when recorded
+      (sprite-state--record-owned-paths (nreverse recorded) 'state)))
   (when sprite-state-locks-enabled
     (let ((path (if (equal (sprite-instance-name) "solo")
                     (file-name-concat
@@ -406,9 +500,23 @@ Call before consumers initialize.  This does not load optional packages."
       (make-directory path t)
       (set-file-modes path #o700)
       (setq lock-file-name-transforms
-            `(("\\`/.*/\\([^/]+\\)\\'" ,(concat (file-name-as-directory path) "\\1") t)))))
+            `(("\\`/.*/\\([^/]+\\)\\'" ,(concat (file-name-as-directory path) "\\1") t)))
+      (unless (equal (sprite-instance-name) "solo")
+        (sprite-state--record-owned-paths '("locks/") 'state))))
   (when sprite-state-auto-save-enabled
     (sprite-state-setup-auto-save)))
+
+(defun sprite-state--dir-desktop-lock-p (file state-dir host)
+  "Return non-nil if FILE is a directory-layout desktop lock for HOST."
+  (let* ((rel (file-relative-name file state-dir))
+         (parts (split-string rel "/")))
+    (and (equal (nth 0 parts) "instances")
+         (equal (nth 1 parts) host)
+         (or (and (= (length parts) 5)
+                  (equal (nth 3 parts) "state"))
+             (and (= (length parts) 7)
+                  (equal (nth 3 parts) "workers")
+                  (equal (nth 5 parts) "state"))))))
 
 ;;;###autoload
 (defun sprite-state-cleanup-candidates (&optional directory)
@@ -426,12 +534,16 @@ Remote directories are rejected.  This function does not modify files."
   (let* ((directory (file-name-as-directory
                      (expand-file-name (or directory user-emacs-directory))))
          (state (expand-file-name "state" directory))
+         (host (car (sprite-conf-host-and-instance)))
          (owner (concat "\\`" (regexp-quote (user-login-name)) "@"
                         (regexp-quote (system-name))
                         "\\.\\([0-9]+\\)\\(?:[:.][0-9]+\\)?\\'"))
-         (desktop-lock
-          (concat "\\`" (regexp-quote (car (sprite-conf-host-and-instance)))
+         (flat-lock
+          (concat "\\`" (regexp-quote host)
                   "-.+-desktop-\\([0-9]+\\)\\.lock"
+                  "\\(?:-" (regexp-quote (user-login-name)) "\\)?\\'"))
+         (dir-lock
+          (concat "\\`desktop-\\([0-9]+\\)\\.lock"
                   "\\(?:-" (regexp-quote (user-login-name)) "\\)?\\'"))
          (files (directory-files directory t "\\`\\.#"))
          candidates)
@@ -439,15 +551,19 @@ Remote directories are rejected.  This function does not modify files."
       (setq files (append files (directory-files-recursively
                                  state "\\`\\.#\\|desktop-[0-9]+\\.lock"))))
     (dolist (file files)
-      (let* ((target (file-symlink-p file))
+      (let* ((base (file-name-nondirectory file))
+             (target (file-symlink-p file))
              (pid
               (cond
-               ((and target (string-prefix-p ".#" (file-name-nondirectory file))
+               ((and target (string-prefix-p ".#" base)
                      (string-match owner target))
                 (string-to-number (match-string 1 target)))
                ((and (not target)
-                     (string-match desktop-lock (file-name-nondirectory file)))
-                (let ((expected (match-string 1 (file-name-nondirectory file)))
+                     (or (and (string-match flat-lock base) (match-string 1 base))
+                         (and (sprite-state--dir-desktop-lock-p file state host)
+                              (string-match dir-lock base)
+                              (match-string 1 base))))
+                (let ((expected (match-string 1 base))
                       (attributes (file-attributes file)))
                   (when (and (file-regular-p file)
                              (equal (file-attribute-user-id attributes) (user-uid))
@@ -494,7 +610,8 @@ Return the Dired buffer, or nil when there are no candidates."
     (add-to-list 'backup-directory-alist (cons "." path))
     (unless (file-exists-p path)
       (make-directory path t))
-    (set-file-modes path #o700)))
+    (set-file-modes path #o700)
+    (sprite-state--record-owned-paths '("backup/") 'state)))
 
 ;;;###autoload
 (defun sprite-state-set-up-custom-file ()
@@ -502,7 +619,11 @@ Return the Dired buffer, or nil when there are no candidates."
 Intended for early `after-init-hook' (at negative depth) so writers
 such as `package--save-selected-packages-1' do not fall back to
 `user-init-file'."
-  (setq custom-file (sprite-state-path "custom.el")))
+  (let ((path (sprite-state-path "custom.el")))
+    (when (eq (sprite--effective-state-layout) 'directory)
+      (make-directory (file-name-directory path) t))
+    (sprite-state--record-owned-paths '("custom.el") 'state)
+    (setq custom-file path)))
 
 ;;;###autoload
 (defun sprite-state-agent-shell-state-path (path)
@@ -545,18 +666,26 @@ This may be called later in startup after setting
            (cons 'desktop-files-not-to-save
                  (sprite-state--merge-desktop-regexps
                   desktop-files-not-to-save sprite-state-desktop-files-not-to-save))))
-    (setq sprite-state--desktop-directory
-          (file-name-directory (sprite-state-path "desktop.el")))
-    (make-directory sprite-state--desktop-directory t)
-    (sprite-state--apply-settings
-     (append sprite-state-desktop-settings
-             `((desktop-base-file-name . ,(sprite-state-file-prefix "desktop.el"))
-               (desktop-base-lock-name . ,(sprite-state-file-prefix
-                                           (format "desktop-%d.lock" (emacs-pid))))
-               (desktop-path . ,(list sprite-state--desktop-directory
-                                      user-emacs-directory
-                                      (expand-file-name "~/")))
-               (desktop-load-locked-desktop . ,(and (daemonp) t)))))
+    (let* ((dir-layout-p (eq (sprite--effective-state-layout) 'directory))
+           (desktop-path-target (sprite-state-path "desktop.el"))
+           (lock-rel (format "desktop-%d.lock" (emacs-pid)))
+           (lock-target (sprite-state-path lock-rel)))
+      (setq sprite-state--desktop-directory
+            (file-name-directory desktop-path-target))
+      (make-directory sprite-state--desktop-directory t)
+      (sprite-state--record-owned-paths (list "desktop.el" lock-rel) 'state)
+      (sprite-state--apply-settings
+       (append sprite-state-desktop-settings
+               `((desktop-base-file-name
+                  . ,(if dir-layout-p
+                         (file-name-nondirectory desktop-path-target)
+                       (sprite-state-file-prefix "desktop.el")))
+                 (desktop-base-lock-name
+                  . ,(if dir-layout-p
+                         (file-name-nondirectory lock-target)
+                       (sprite-state-file-prefix lock-rel)))
+                 (desktop-path . ,(list sprite-state--desktop-directory))
+                 (desktop-load-locked-desktop . ,(and (daemonp) t))))))
     (setq sprite-state--last-save-time (current-time))
     (when (eq sprite-state-desktop-restore-style 'staged)
       (require 'sprite-desktop)
