@@ -26,6 +26,8 @@
 ;; tests create dynamic bindings, read dynamically by sprite--direct-target.
 (defvar server-use-tcp)
 (defvar server-auth-dir)
+(defvar argi)
+(defvar command-line-args-left)
 
 (require 'sprite)
 (require 'sprite-daemon)
@@ -1782,6 +1784,21 @@ and `sprite-communication-fallback' is non-nil."
             (should (string-match-p "hud" (buffer-string)))))
       (when (buffer-live-p buf)
         (kill-buffer buf)))))
+
+(ert-deftest sprite/clix-id-flag ()
+  "The `--id' clix flag sets `sprite-cli-instance-id' and autoloads cleanly."
+  (should (fboundp 'cli/sprite-id))
+  (should (memq 'cli/sprite-id command-line-functions))
+  (let ((sprite-cli-instance-id nil))
+    (dlet ((argi "--id=my-instance"))
+      (should (cli/sprite-id))
+      (should (equal sprite-cli-instance-id "my-instance"))))
+  (let ((sprite-cli-instance-id nil))
+    (dlet ((argi "--id")
+           (command-line-args-left '("other-instance")))
+      (should (cli/sprite-id))
+      (should (equal sprite-cli-instance-id "other-instance"))
+      (should (null command-line-args-left)))))
 
 (provide 'test-sprite)
 ;;; test-sprite.el ends here

@@ -14,6 +14,8 @@
 (require 'generator)
 (require 'sprite-batch)
 
+(defvar argi)
+
 (ert-deftest sprite-batch/timing-includes-autoload ()
   "A slow autoload is included in the `logx' operation timing."
   (let ((file (make-temp-file "sprite-test-autoload-" nil ".el"))
@@ -893,6 +895,16 @@
      :unless nil)
     (should ran)
     (should done)))
+
+(ert-deftest sprite-batch/clix-init-timing-flag ()
+  "The `--with-init-timing' clix flag enables `sprite' and `init' debug levels."
+  (should (fboundp 'cli/init-timing))
+  (should (memq 'cli/init-timing command-line-functions))
+  (let ((logx-category-levels nil))
+    (dlet ((argi "--with-init-timing"))
+      (should (cli/init-timing)))
+    (should (eq (alist-get 'sprite logx-category-levels) 'debug))
+    (should (eq (alist-get 'init logx-category-levels) 'debug))))
 
 (provide 'test-sprite-batch)
 ;;; test-sprite-batch.el ends here
