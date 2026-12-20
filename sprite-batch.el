@@ -18,6 +18,7 @@
 (require 'pcase)
 (require 'subr-x)
 (require 'logx)
+(require 'clix)
 (require 'sprite)
 
 (defgroup sprite-batch nil
@@ -578,6 +579,15 @@ after the timing report.  Intended for `emacs-startup-hook'."
                          :on-done (lambda ()
                                     (sprite-startup-report-timing)
                                     (when on-done (funcall on-done))))))))
+
+;;;###autoload
+(register-clix-flag init-timing
+  :flag "--with-init-timing"
+  :doc "Enable `logx' debug timing for `sprite' and `init' operations."
+  :consume nil
+  :action (progn
+            (logx-set-category-level 'sprite 'debug)
+            (logx-set-category-level 'init 'debug)))
 
 ;;;###autoload
 (defun sprite-batch-cancel (&optional target)
