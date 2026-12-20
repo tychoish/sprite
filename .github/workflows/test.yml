@@ -34,13 +34,13 @@ jobs:
         uses: tychoish/elisp-ci/lint@v0.1.0
         with:
           elpaish: true
-          dependencies: "logx"
+          dependencies: "logx clix"
 
       - name: Run Tests
         uses: tychoish/elisp-ci@v0.1.0
         with:
           elpaish: true
-          dependencies: "logx"
+          dependencies: "logx clix"
 
   # Each client runs its unit, integration, and timeout tests against every
   # supported Emacs version. The Go suite also exercises the CLI.
