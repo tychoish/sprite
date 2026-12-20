@@ -295,11 +295,32 @@
 
 (ert-deftest sprite-state-default-mappings-populated ()
   "Verify `sprite-state-mappings' ships with default state variable mappings."
+  (should (equal (alist-get 'custom-file sprite-state-mappings) "custom.el"))
   (should (equal (alist-get 'savehist-file sprite-state-mappings) "history.el"))
   (should (equal (alist-get 'recentf-save-file sprite-state-mappings) "recentf.el"))
   (should (equal (alist-get 'bookmark-default-file sprite-state-mappings) "bookmarks.el"))
   (should (equal (alist-get 'magit-dash-prune-cache-dir sprite-state-mappings)
                  "magit-dash-gh-prune/")))
+
+(ert-deftest sprite-state-configure-sets-custom-file-by-default ()
+  "Verify `sprite-state-configure' routes `custom-file' via default mappings."
+  (let ((orig-custom (default-value 'custom-file))
+        (sprite-state-locks-enabled nil)
+        (sprite-state-auto-save-enabled nil)
+        (tmp-dir (make-temp-file "sprite-custom-default-" t)))
+    (unwind-protect
+        (let ((user-emacs-directory tmp-dir)
+              (sprite-instance-id "inst")
+              (sprite--system-name-cached "host")
+              (sprite--established-instance-root nil)
+              (sprite--established-state-layout nil)
+              (sprite-state--established-state-root nil))
+          (set-default 'custom-file nil)
+          (sprite-state-configure)
+          (should (equal (default-value 'custom-file)
+                         (sprite-state-path "custom.el"))))
+      (set-default 'custom-file orig-custom)
+      (delete-directory tmp-dir t))))
 
 (ert-deftest sprite-state-set-up-custom-file-sets-instance-path ()
   "Verify `sprite-state-set-up-custom-file' points `custom-file' to instance state."

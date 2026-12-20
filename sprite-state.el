@@ -84,6 +84,7 @@ error if DIRECTORY does not exist."
     (bookmark-default-file . "bookmarks.el")
     (code-review-db-database-file . "code-review/db.sqlite")
     (code-review-log-file . "code-review/error.log")
+    (custom-file . "custom.el")
     (dape-default-breakpoints-file . "dape-breakpoints.el")
     (denote-sync-cache-directory . "denote-sync/")
     (eshell-history-file-name . "eshell")
@@ -616,9 +617,10 @@ Return the Dired buffer, or nil when there are no candidates."
 ;;;###autoload
 (defun sprite-state-set-up-custom-file ()
   "Set `custom-file' to the instance-scoped `custom.el' path.
-Intended for early `after-init-hook' (at negative depth) so writers
-such as `package--save-selected-packages-1' do not fall back to
-`user-init-file'."
+`custom-file' is also mapped by default in `sprite-state-mappings'
+when `sprite-state-configure' runs; this helper remains available for
+callers that configure `custom-file' independently or in early
+`after-init-hook'."
   (let ((path (sprite-state-path "custom.el")))
     (when (eq (sprite--effective-state-layout) 'directory)
       (make-directory (file-name-directory path) t))

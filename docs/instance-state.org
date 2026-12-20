@@ -55,6 +55,7 @@ The default mappings already cover these package writers:
 
 | Default location          | Writer setting                   | State name                 |
 |---------------------------+----------------------------------+----------------------------|
+| custom.el                 | custom-file                      | custom.el                  |
 | hitl-plans/               | hitl-plan-directory              | hitl/                      |
 | projectile-bookmarks.eld  | projectile-known-projects-file   | projectile-bookmarks.eld   |
 | projectile-frecency.eld   | projectile-frecency-file         | projectile-frecency.eld    |
@@ -76,8 +77,8 @@ like =~/.emacs.d/init.el=, divide startup into two explicit phases:
    minimally activate the installed =sprite= prerequisite, resolve CLI
    =--id= / daemon identity before caching, call
    =sprite-state-initialize-root= (importing =SPRITE_INSTANCE_DIRECTORY=
-   or site layout policy), then call =sprite-state-configure= and
-   =sprite-state-set-up-custom-file=.  Do not start persistence timers or
+   or site layout policy), then call =sprite-state-configure= (which
+   includes =custom-file= by default).  Do not start persistence timers or
    restore desktops here.  Missing =sprite= fails visibly before consumers
    write; initial cold installation installs =sprite= first.
 2. *Late lifecycle phase* (startup operations batch): enable

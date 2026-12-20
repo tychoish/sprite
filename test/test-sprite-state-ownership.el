@@ -29,7 +29,8 @@
           (sprite--established-state-layout nil)
           (sprite-state--established-state-root nil)
           (sprite--registry (make-hash-table :test #'equal))
-          (sprite-state-mappings '((hitl-plan-directory . "hitl/")
+          (sprite-state-mappings '((custom-file . "custom.el")
+                                   (hitl-plan-directory . "hitl/")
                                    (projectile-known-projects-file . "projectile-bookmarks.eld")
                                    (projectile-frecency-file . "projectile-frecency.eld")
                                    (recentf-save-file . "recentf.el")
@@ -213,7 +214,6 @@
           savehist-file)
       (sprite-state-initialize-root)
       (sprite-state-configure)
-      (sprite-state-set-up-custom-file)
       (dolist (var '(hitl-plan-directory projectile-known-projects-file
                      projectile-frecency-file recentf-save-file savehist-file
                      custom-file))
@@ -263,7 +263,6 @@
               (sprite--established-state-layout nil)
               (sprite-state--established-state-root nil))
           (sprite-state-configure)
-          (sprite-state-set-up-custom-file)
           (write-region "data" nil (sprite-state-path "history.el"))
           (write-region "(setq x 1)" nil (sprite-instance-config-file "gen.el"))))
       (sprite--write-decommissioned-file target)
