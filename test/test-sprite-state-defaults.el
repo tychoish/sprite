@@ -269,10 +269,16 @@
   "Verify commands in `sprite-state-enabled-commands' are toggled with mode."
   (let ((sprite-state-global-mode nil)
         (sprite-state--active nil)
+        (sprite-state--owned-modes nil)
+        (sprite-state--saved-settings nil)
+        (sprite-state-settings nil)
         (sprite-state-enabled-commands '(test-sprite-cmd-1 test-sprite-cmd-2))
         (sprite-state-mappings nil)
+        (sprite-state-locks-enabled nil)
+        (sprite-state-auto-save-enabled nil)
         (sprite-state-desktop-enabled nil)
-        (sprite-state-recentf-enabled nil))
+        (sprite-state-recentf-enabled nil)
+        (savehist-mode t))
     (put 'test-sprite-cmd-1 'disabled t)
     (put 'test-sprite-cmd-2 'disabled t)
     (unwind-protect
