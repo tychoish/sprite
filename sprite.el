@@ -2,7 +2,7 @@
 
 ;; Author: Sam Kleinman
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (seq "2.24") (logx "0.2.0"))
+;; Package-Requires: ((emacs "29.1") (seq "2.24") (logx "0.2.0") (clix "0.1.0"))
 ;; URL: https://github.com/tychoish/sprite
 ;; Keywords: tools, daemon, processes
 
@@ -35,6 +35,7 @@
 (require 'seq)
 (require 'subr-x)
 (require 'generator)
+(require 'clix)
 
 (declare-function gen-p "gen" (sequence))
 (declare-function gen--next "gen" (sequence))
@@ -92,6 +93,12 @@ Set by `sprite-set-up-instance-name' at startup.")
 
 (defvar sprite-cli-instance-id nil
   "CLI-specified instance name; set from --id command-line arguments.")
+
+;;;###autoload
+(register-clix-flag sprite-id
+  :flag "--id"
+  :doc "Specify Emacs instance ID for sprite."
+  :var sprite-cli-instance-id)
 
 (defvar sprite--established-instance-root nil
   "Established instance root directory for this process, or nil.")
