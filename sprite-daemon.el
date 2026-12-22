@@ -1658,6 +1658,216 @@ Returns a plist with `:dry-run', `:found', `:removed', and
           :removed removed
           :stale-server-files stale-files)))
 
+(defun sprite--fan-out-async (items fn done)
+  "Call (FN ITEM CB) for each item in ITEMS concurrently.
+Invokes DONE once with the list of results preserving ITEMS order."
+  (let* ((count (length items))
+         (results (make-vector count nil))
+         (remaining count))
+    (if (zerop count)
+        (funcall done nil)
+      (cl-loop for item in items
+               for idx from 0
+               do (let ((i idx)
+                        (called nil))
+                    (funcall fn item
+                             (lambda (val)
+                               (unless called
+                                 (setq called t)
+                                 (aset results i val)
+                                 (cl-decf remaining)
+                                 (when (zerop remaining)
+                                   (funcall done (append results nil)))))))))))
+
+(defun sprite--running-p-async (full-name callback &optional timeout)
+  "Check asynchronously whether sprite FULL-NAME appears to be live.
+Checks the log buffer's live process PID first (no I/O); otherwise spawns
+a non-blocking `emacsclient' ping bounded by TIMEOUT seconds (default 2).
+Invokes CALLBACK once with non-nil if live, nil otherwise."
+  (if (when-let* ((buf (get-buffer (sprite--log-buffer-name full-name)))
+                  (proc (get-buffer-process buf))
+                  ((process-live-p proc))
+                  (s (sprite--registry-get full-name))
+                  (pid (sprite-pid s))
+                  ((= pid (process-id proc))))
+        t)
+      (funcall callback t)
+    (let* ((secs (or timeout 2))
+           (buf (generate-new-buffer " *sprite-running-probe*"))
+           (proc nil)
+           (timer nil)
+           (settled nil)
+           (finish (lambda (alive)
+                     (unless settled
+                       (setq settled t)
+                       (when (timerp timer)
+                         (cancel-timer timer)
+                         (setq timer nil))
+                       (when (and proc (process-live-p proc))
+                         (delete-process proc))
+                       (when (buffer-live-p buf)
+                         (kill-buffer buf))
+                       (funcall callback alive)))))
+      (condition-case nil
+          (progn
+            (setq proc
+                  (make-process
+                   :name (format "sprite-running-probe-%s" full-name)
+                   :buffer buf
+                   :noquery t
+                   :command (append (list "emacsclient")
+                                    (sprite--emacsclient-address-args full-name)
+                                    (list "-w" (number-to-string (ceiling secs))
+                                          "--eval" "t"))
+                   :sentinel (lambda (p _event)
+                               (when (not (process-live-p p))
+                                 (funcall finish
+                                          (and (= 0 (process-exit-status p))
+                                               (buffer-live-p buf)
+                                               (not (null (condition-case nil
+                                                              (read (with-current-buffer buf
+                                                                      (buffer-string)))
+                                                            (error nil))))))))))
+            (setq timer (run-at-time secs nil (lambda () (funcall finish nil)))))
+        (error (funcall finish nil))))))
+
+(defun sprite--server-file-refused-p-async (file callback &optional timeout)
+  "Probe TCP server FILE without blocking; call CALLBACK non-nil if refused.
+Opens a non-blocking TCP connection (`:nowait t') and invokes CALLBACK
+once with t when the connection is refused/failed, or nil when the
+connection succeeds, FILE is not a TCP server file, or TIMEOUT seconds
+\(default 2) elapse."
+  (let* ((line (condition-case nil
+                   (with-temp-buffer
+                     (insert-file-contents file nil 0 80)
+                     (car (split-string (buffer-string) "\n")))
+                 (error nil)))
+         (secs (or timeout 2)))
+    (if (not (and line (string-match "\\`\\([^: ]+\\):\\([0-9]+\\)" line)))
+        (funcall callback nil)
+      (let* ((host (match-string 1 line))
+             (port (string-to-number (match-string 2 line)))
+             (proc nil)
+             (timer nil)
+             (settled nil)
+             (finish (lambda (refused)
+                       (unless settled
+                         (setq settled t)
+                         (when (timerp timer)
+                           (cancel-timer timer)
+                           (setq timer nil))
+                         (when (and proc (process-live-p proc))
+                           (delete-process proc))
+                         (funcall callback refused)))))
+        (condition-case nil
+            (progn
+              (setq proc
+                    (make-network-process
+                     :name "sprite-stale-probe"
+                     :noquery t
+                     :nowait t
+                     :host host
+                     :service port
+                     :sentinel (lambda (p event)
+                                 (cond
+                                  ((string-prefix-p "open" event)
+                                   (funcall finish nil))
+                                  ((or (string-prefix-p "failed" event)
+                                       (string-prefix-p "connection broken" event)
+                                       (string-prefix-p "deleted" event)
+                                       (not (process-live-p p)))
+                                   (funcall finish t))))))
+              (when (and proc (eq (process-status proc) 'open))
+                (funcall finish nil))
+              (unless settled
+                (setq timer (run-at-time secs nil (lambda () (funcall finish nil))))))
+          (file-error (funcall finish t))
+          (error (funcall finish nil)))))))
+
+(defun sprite--stale-server-files-async (callback)
+  "Find unprotected refused TCP server files asynchronously.
+Calls CALLBACK with the list of refused files in `server-auth-dir'."
+  (if (not (and (boundp 'server-auth-dir)
+                server-auth-dir
+                (file-directory-p server-auth-dir)))
+      (funcall callback nil)
+    (let* ((protected (sprite-protected-names))
+           (candidates
+            (seq-filter
+             (lambda (f) (not (member (file-name-nondirectory f) protected)))
+             (directory-files server-auth-dir t directory-files-no-dot-files-regexp))))
+      (sprite--fan-out-async
+       candidates
+       (lambda (f cb)
+         (sprite--server-file-refused-p-async
+          f (lambda (refused) (funcall cb (and refused f)))))
+       (lambda (results)
+         (funcall callback (delq nil results)))))))
+
+;;;###autoload
+(defun sprite-cleanup-stale-async (dry-run callback)
+  "Find, and optionally delete, stale sprite state dirs and server files.
+Non-blocking counterpart to `sprite-cleanup-stale': liveness probes run
+via `sprite--running-p-async' and TCP server-file probes use `:nowait t'.
+When DRY-RUN is non-nil, report candidates without deleting anything.
+Invokes CALLBACK once with a plist containing `:dry-run', `:found',
+`:removed', and `:stale-server-files'."
+  (let* ((protected (sprite-protected-names))
+         (dir-candidates
+          (delq nil
+                (seq-map
+                 (lambda (full)
+                   (unless (member full protected)
+                     (when-let* ((reason (sprite--stale-state-reason full)))
+                       (cons full reason))))
+                 (sprite--discover-state-dirs))))
+         (pending 2)
+         (stale-dirs nil)
+         (stale-files nil)
+         (finish-part
+          (lambda ()
+            (cl-decf pending)
+            (when (zerop pending)
+              (let (found removed)
+                (dolist (pair stale-dirs)
+                  (let* ((full (car pair))
+                         (reason (cdr pair))
+                         (dir (sprite-state-directory :full-name full))
+                         (entry (list :name full
+                                      :directory (expand-file-name dir)
+                                      :reason reason)))
+                    (push entry found)
+                    (unless dry-run
+                      (condition-case err
+                          (progn
+                            (when (equal reason "decommissioned-marker-only")
+                              (delete-file (expand-file-name "DECOMMISSIONED" dir)))
+                            (delete-directory dir)
+                            (sprite--registry-remove full)
+                            (push entry removed))
+                        (error (setf (plist-get (car found) :error)
+                                     (error-message-string err)))))))
+                (unless dry-run
+                  (mapc #'delete-file stale-files))
+                (funcall callback
+                         (list :dry-run (and dry-run t)
+                               :found (nreverse found)
+                               :removed (nreverse removed)
+                               :stale-server-files stale-files)))))))
+    (sprite--fan-out-async
+     dir-candidates
+     (lambda (pair cb)
+       (sprite--running-p-async
+        (car pair)
+        (lambda (alive) (funcall cb (and (not alive) pair)))))
+     (lambda (checked)
+       (setq stale-dirs (delq nil checked))
+       (funcall finish-part)))
+    (sprite--stale-server-files-async
+     (lambda (files)
+       (setq stale-files files)
+       (funcall finish-part)))))
+
 (defun sprite--direct-target (full-name)
   "Return the sprite-direct TARGET string for FULL-NAME.
 When the sprite runs with `server-use-tcp', reads its TCP server file
