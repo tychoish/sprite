@@ -1811,7 +1811,7 @@ Non-blocking counterpart to `sprite-cleanup-stale': liveness probes run
 via `sprite--running-p-async' and TCP server-file probes use `:nowait t'.
 When DRY-RUN is non-nil, report candidates without deleting anything.
 Invokes CALLBACK once with a plist containing `:dry-run', `:found',
-`:removed', and `:stale-server-files'."
+`:removed', `:stale-server-files', and `:server-file-errors'."
   (let* ((protected (sprite-protected-names))
          (dir-candidates
           (delq nil
@@ -1828,7 +1828,7 @@ Invokes CALLBACK once with a plist containing `:dry-run', `:found',
           (lambda ()
             (cl-decf pending)
             (when (zerop pending)
-              (let (found removed)
+              (let (found removed server-file-errors)
                 (dolist (pair stale-dirs)
                   (let* ((full (car pair))
                          (reason (cdr pair))
@@ -1848,12 +1848,21 @@ Invokes CALLBACK once with a plist containing `:dry-run', `:found',
                         (error (setf (plist-get (car found) :error)
                                      (error-message-string err)))))))
                 (unless dry-run
-                  (mapc #'delete-file stale-files))
+                  (seq-do
+                   (lambda (file)
+                     (condition-case err
+                         (delete-file file)
+                       (file-missing nil)
+                       (file-error
+                        (push (list :file file :error (error-message-string err))
+                              server-file-errors))))
+                   stale-files))
                 (funcall callback
                          (list :dry-run (and dry-run t)
                                :found (nreverse found)
                                :removed (nreverse removed)
-                               :stale-server-files stale-files)))))))
+                               :stale-server-files stale-files
+                               :server-file-errors (nreverse server-file-errors))))))))
     (sprite--fan-out-async
      dir-candidates
      (lambda (pair cb)

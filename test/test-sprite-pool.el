@@ -19,6 +19,7 @@
   (declare (indent 0) (debug t))
   `(let* ((tmp-home (file-name-as-directory (make-temp-file "sprite-pool-" t)))
           (user-emacs-directory tmp-home)
+          (process-environment (copy-sequence process-environment))
           (sprite-instance-id "work")
           (sprite--system-name-cached "testhost")
           (sprite--registry (make-hash-table :test #'equal))
@@ -44,7 +45,10 @@
           (sprite-pool-require-tag nil)
           (sprite-active-threshold 30))
      (unwind-protect
-         (progn ,@body)
+         (progn
+           (setenv sprite--instance-root-env nil)
+           (setenv sprite--state-layout-env nil)
+           ,@body)
        (sprite-pool--stop-timers)
        (delete-directory tmp-home t))))
 
@@ -87,7 +91,7 @@
         (should (sprite-last-failure s)))
       ;; Decommissioned: refused.
       (sprite--ensure-state-dir full)
-      (sprite--write-decommissioned-file full)
+      (should (sprite--write-decommissioned-file full))
       (should-error (sprite-ensure-running full) :type 'user-error))))
 
 (ert-deftest sprite-pool-test/ensure-running-shares-in-flight-reservation ()
