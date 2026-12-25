@@ -46,6 +46,7 @@
 (declare-function sprite-system-add-on-idle "sprite-system")
 (declare-function sprite-system-remove-on-idle "sprite-system")
 (declare-function sprite-list "sprite-list")
+(declare-function sprite-state--flat-files-for-instance "sprite-state" (full-name &optional state-dir host))
 (defvar savehist-additional-variables)
 (defvar savehist-mode)
 
@@ -80,6 +81,7 @@ Full entries are live when not decommissioned."
   running-status
   startup       ; nil | 'sync | 'idle — non-nil marks a declared definition
   suspended     ; non-nil when explicitly stopped until manual resume/ensure
+  lifecycle     ; nil | 'ephemeral | 'pool | 'bespoke
   tags          ; list of symbol tags (e.g. pool, fleet, dedicated, interactive, agentic)
   start-attempts ; consecutive failed start/recovery count
   last-failure  ; string describing most recent start/recovery error
@@ -123,23 +125,94 @@ are eligible for pool reconciliation and automatic acquisition."
        (t (user-error "Invalid sprite tag: %S" item))))
     (seq-uniq (nreverse result))))
 
-(defun sprite--tags-file (full-name)
-  "Return path to the TAGS metadata file for FULL-NAME."
-  (file-name-concat (sprite-state-directory :full-name full-name) "TAGS"))
+(defun sprite--resolve-lifecycle (lifecycle tags startup)
+  "Resolve lifecycle class from explicit LIFECYCLE, TAGS, and STARTUP.
+Rejects combining `ephemeral' with bespoke tags or non-nil STARTUP."
+  (let* ((explicit (sprite--normalize-lifecycle lifecycle))
+         (norm-tags (sprite--normalize-tags tags))
+         (has-bespoke-tag (seq-some (lambda (tag) (memq tag sprite-dedicated-tags))
+                                    norm-tags))
+         (has-ephemeral-tag (memq 'ephemeral norm-tags))
+         (has-pool-tag (seq-some (lambda (tag) (memq tag sprite-pool-tags))
+                                 norm-tags)))
+    (when (and (or (eq explicit 'ephemeral) has-ephemeral-tag)
+               (or has-bespoke-tag startup))
+      (user-error "Cannot combine ephemeral lifecycle with bespoke tags or startup definition"))
+    (cond
+     (explicit explicit)
+     ((or startup has-bespoke-tag) 'bespoke)
+     (has-ephemeral-tag 'ephemeral)
+     (has-pool-tag 'pool)
+     (t nil))))
 
-(defun sprite--read-tags-file (full-name)
+(defun sprite-effective-lifecycle (sprite-or-name)
+  "Return lifecycle class (`ephemeral', `pool', `bespoke', or nil).
+Accepts a `sprite' struct or a sprite name string.  Infers from tags,
+startup definition, and root path when the raw `lifecycle' slot is nil."
+  (when-let* ((s (if (sprite-p sprite-or-name)
+                     sprite-or-name
+                   (sprite--registry-get sprite-or-name))))
+    (or (sprite-lifecycle s)
+        (sprite--resolve-lifecycle nil (sprite-tags s) (sprite-startup s))
+        (when-let* ((root (sprite-root-dir s)))
+          (sprite--lifecycle-from-root-path root)))))
+
+(defun sprite-ephemeral-p (sprite-or-name)
+  "Return non-nil when SPRITE-OR-NAME has `ephemeral' lifecycle."
+  (eq (sprite-effective-lifecycle sprite-or-name) 'ephemeral))
+
+(defun sprite-bespoke-p (sprite-or-name)
+  "Return non-nil when SPRITE-OR-NAME has `bespoke' lifecycle."
+  (eq (sprite-effective-lifecycle sprite-or-name) 'bespoke))
+
+(defun sprite--lifecycle-file (full-name &optional state-dir)
+  "Return path to the LIFECYCLE metadata file for FULL-NAME."
+  (file-name-concat (or state-dir (sprite-state-directory :full-name full-name))
+                    "LIFECYCLE"))
+
+(defun sprite--read-lifecycle-file (full-name &optional state-dir)
+  "Read persisted lifecycle symbol from FULL-NAME's state dir, or nil."
+  (let ((file (sprite--lifecycle-file full-name state-dir)))
+    (when (and (file-regular-p file) (not (file-symlink-p file)))
+      (ignore-errors
+        (with-temp-buffer
+          (insert-file-contents file)
+          (sprite--normalize-lifecycle (string-trim (buffer-string))))))))
+
+(defun sprite--write-lifecycle-file (full-name lifecycle &optional state-dir)
+  "Persist LIFECYCLE symbol into FULL-NAME's state dir when present."
+  (let* ((norm (sprite--normalize-lifecycle lifecycle))
+         (dir (or state-dir
+                  (if norm
+                      (sprite-state-directory :full-name full-name :lifecycle norm)
+                    (sprite-state-directory :full-name full-name))))
+         (file (sprite--lifecycle-file full-name dir)))
+    (when (file-directory-p dir)
+      (if norm
+          (with-temp-file file
+            (insert (symbol-name norm) "\n"))
+        (when (file-exists-p file)
+          (delete-file file))))
+    norm))
+
+(defun sprite--tags-file (full-name &optional state-dir)
+  "Return path to the TAGS metadata file for FULL-NAME."
+  (file-name-concat (or state-dir (sprite-state-directory :full-name full-name))
+                    "TAGS"))
+
+(defun sprite--read-tags-file (full-name &optional state-dir)
   "Read persisted tags list from FULL-NAME's state dir, or nil."
-  (let ((file (sprite--tags-file full-name)))
+  (let ((file (sprite--tags-file full-name state-dir)))
     (when (and (file-regular-p file) (not (file-symlink-p file)))
       (ignore-errors
         (with-temp-buffer
           (insert-file-contents file)
           (sprite--normalize-tags (read (current-buffer))))))))
 
-(defun sprite--write-tags-file (full-name tags)
+(defun sprite--write-tags-file (full-name tags &optional state-dir)
   "Persist normalized TAGS list into FULL-NAME's state dir when present."
-  (let ((dir (sprite-state-directory :full-name full-name))
-        (file (sprite--tags-file full-name))
+  (let ((dir (or state-dir (sprite-state-directory :full-name full-name)))
+        (file (sprite--tags-file full-name state-dir))
         (norm (sprite--normalize-tags tags)))
     (when (file-directory-p dir)
       (if norm
@@ -187,6 +260,7 @@ A list of plists; populated by `sprite--registry-serialize'.")
         :last-contact (sprite-last-contact s)
         :startup (sprite-startup s)
         :suspended (sprite-suspended s)
+        :lifecycle (sprite-lifecycle s)
         :tags (sprite-tags s)
         :start-attempts (sprite-start-attempts s)
         :last-failure (sprite-last-failure s)
@@ -208,6 +282,7 @@ A list of plists; populated by `sprite--registry-serialize'.")
    :last-contact (plist-get plist :last-contact)
    :startup (plist-get plist :startup)
    :suspended (plist-get plist :suspended)
+   :lifecycle (sprite--normalize-lifecycle (plist-get plist :lifecycle))
    :tags (sprite--normalize-tags (plist-get plist :tags))
    :start-attempts (plist-get plist :start-attempts)
    :last-failure (plist-get plist :last-failure)
@@ -227,41 +302,67 @@ A list of plists; populated by `sprite--registry-serialize'.")
           (or sprite--registry-saved nil)))
 
 (defun sprite--discover-state-dirs ()
-  "Return full-name strings for all sprite state directories on disk."
-  (when (file-directory-p (sprite-state-directory))
-    (thread-last (directory-files (sprite-state-directory) nil nil t)
-      (seq-filter #'sprite--full-name-p))))
+  "Return full-name strings for all sprite state directories on disk.
+Scans both legacy `sprite-state-directory' and all supported directory
+styles for the current parent instance."
+  (let ((self (sprite-instance-name))
+        (found (make-hash-table :test #'equal)))
+    (when (file-directory-p (sprite-state-directory))
+      (dolist (name (directory-files (sprite-state-directory) nil nil t))
+        (when (sprite--full-name-p name)
+          (puthash name t found))))
+    (dolist (wr (sprite--discover-worker-roots nil self))
+      (puthash (plist-get wr :name) t found))
+    (sort (map-keys found) #'string<)))
 
 (defun sprite--decommissioned-p (full-name)
   "Return t if the DECOMMISSIONED marker file exists for FULL-NAME."
-  (file-exists-p
-   (file-name-concat (sprite-state-directory :full-name full-name) "DECOMMISSIONED")))
+  (let* ((s (sprite--registry-get full-name))
+         (state-dir (or (and s (sprite-state-dir s))
+                        (sprite-state-directory :full-name full-name))))
+    (file-exists-p (file-name-concat state-dir "DECOMMISSIONED"))))
 
 (defun sprite--write-decommissioned-file (full-name)
   "Write the DECOMMISSIONED marker file for FULL-NAME, returning t on success."
   (condition-case _
-      (progn
-        (write-region "" nil
-                      (file-name-concat (sprite-state-directory :full-name full-name)
-                                        "DECOMMISSIONED"))
+      (let* ((s (sprite--registry-get full-name))
+             (state-dir (or (and s (sprite-state-dir s))
+                            (sprite-state-directory :full-name full-name))))
+        (write-region "" nil (file-name-concat state-dir "DECOMMISSIONED"))
         t)
     (error nil)))
 
-(defun sprite--allocated-indices (parent)
-  "Return list of idx integers in use for PARENT, from disk state directories."
-  (thread-last (sprite--discover-state-dirs)
-    (seq-map #'sprite--parse-full-name)
-    (seq-filter (lambda (parts)
-                  (and parts
-                       (equal parent (car parts))
-                       (not (sprite--decommissioned-p
-                              (sprite--format-full-name
-                               (car parts) (cadr parts) (caddr parts)))))))
-    (seq-map #'cadr)))
+(defun sprite--allocated-indices (parent &optional unique-name include-decommissioned)
+  "Return list of idx integers in use for PARENT.
+When UNIQUE-NAME is non-nil, restrict to entries matching
+\(PARENT, UNIQUE-NAME) across both `sprite--registry-all' and
+`sprite--discover-state-dirs'.  When INCLUDE-DECOMMISSIONED is non-nil,
+include un-wiped DECOMMISSIONED tombstones."
+  (let ((seen (make-hash-table :test #'eql)))
+    (cl-labels
+        ((record (full)
+           (when-let* ((parts (sprite--parse-full-name full))
+                       ((equal parent (car parts)))
+                       ((or (null unique-name)
+                            (equal unique-name (caddr parts))))
+                       ((or include-decommissioned
+                            (not (sprite--decommissioned-p full)))))
+             (puthash (cadr parts) t seen))))
+      (dolist (full (sprite--discover-state-dirs))
+        (record full))
+      (when unique-name
+        (dolist (s (sprite--registry-all))
+          (when (sprite--full-name-p (sprite-name s))
+            (record (sprite-name s))))))
+    (sort (map-keys seen) #'<)))
 
-(defun sprite--next-idx (parent)
-  "Return the lowest non-negative integer index not in use for PARENT."
-  (let ((used (sprite--allocated-indices parent))
+(defun sprite--next-idx (parent &optional unique-name)
+  "Return the lowest non-negative integer index not in use for PARENT.
+When UNIQUE-NAME is non-nil, scope allocation to (PARENT, UNIQUE-NAME)
+across registry and disk, including un-wiped DECOMMISSIONED tombstones."
+  (let ((used (if unique-name
+                  (sprite--allocated-indices parent unique-name t)
+                (sprite--allocated-indices parent)))
         (n 0))
     (while (member n used)
       (setq n (1+ n)))
@@ -270,17 +371,30 @@ A list of plists; populated by `sprite--registry-serialize'.")
 (defun sprite--make-from-state-dir (full-name)
   "Create minimal sprite struct from discovered state directory FULL-NAME."
   (if-let* ((parts (sprite--parse-full-name full-name)))
-    (let ((parent (nth 0 parts))
-          (idx (nth 1 parts))
-          (unique-name (nth 2 parts))
-          (dir-mode (eq (sprite--effective-state-layout) 'directory)))
+    (let* ((parent (nth 0 parts))
+           (idx (nth 1 parts))
+           (unique-name (nth 2 parts))
+           (existing-root (sprite--find-existing-worker-root full-name))
+           (dir-mode (or existing-root
+                         (eq (sprite--effective-state-layout) 'directory)))
+           (root-dir (or existing-root
+                         (when dir-mode (sprite-instance-root full-name))))
+           (state-dir (if root-dir
+                          (directory-file-name
+                           (file-name-concat root-dir sprite--instance-daemon-directory))
+                        (sprite-state-directory :full-name full-name)))
+           (tags (sprite--read-tags-file full-name state-dir))
+           (lc (or (sprite--read-lifecycle-file full-name state-dir)
+                   (when root-dir (sprite--lifecycle-from-root-path root-dir))
+                   (sprite--resolve-lifecycle nil tags nil))))
       (sprite--make :name full-name
                     :idx idx
                     :parent parent
                     :unique-name unique-name
-                    :state-dir (sprite-state-directory :full-name full-name)
-                    :root-dir (when dir-mode (sprite-instance-root full-name))
-                    :tags (sprite--read-tags-file full-name)))
+                    :state-dir state-dir
+                    :root-dir root-dir
+                    :lifecycle lc
+                    :tags tags))
     (error "Cannot parse sprite name: %s" full-name)))
 
 (defun sprite--discover-and-sync-registry ()
@@ -370,25 +484,30 @@ Returns a list of plists `(:name :server-type :server-file :live)'."
 
 (defun sprite--discover-other-state-dirs ()
   "Discover sprite state directories belonging to other parent daemons.
-Scans sibling `*-sprite' directories under `sprite-state-root', and
-sibling controllers under `state/instances/<host>/'.
-Returns plists `(:name :parent :idx :unique-name :state-dir :decommissioned)'."
+Scans sibling `*-sprite' directories under `sprite-state-root', and all
+supported worker directory styles (`state-grouped', `sprites-flat',
+`state-sprites-tree', and `instances')."
   (let* ((root (sprite-state-root))
+         (self (sprite-instance-name))
          (own-dir (file-name-as-directory (expand-file-name (sprite-state-directory))))
          (host (car (sprite-conf-host-and-instance)))
          (prefix (concat host "-"))
-         (instances-host (file-name-concat root sprite--instances-directory host))
+         (seen (make-hash-table :test #'equal))
          result)
     (when (file-directory-p root)
       (dolist (dir (directory-files root t directory-files-no-dot-files-regexp))
         (let ((base (file-name-nondirectory dir))
               (dir-slash (file-name-as-directory (expand-file-name dir))))
           (when (and (file-directory-p dir)
+                     (not (file-symlink-p (directory-file-name dir)))
                      (not (equal dir-slash own-dir))
                      (string-prefix-p prefix base)
-                     (string-match-p "-sprite\\(?:-.*\\)?\\'" base))
+                     (string-match-p "-sprite\\(?:-.*\\)?\\'" base)
+                     (not (string-match-p "-sprites\\(?:-pool\\|-ephemeral\\)?\\'" base)))
             (dolist (child (directory-files dir nil nil t))
-              (when-let* ((parts (sprite--parse-full-name child)))
+              (when-let* ((parts (sprite--parse-full-name child))
+                          ((not (gethash child seen))))
+                (puthash child t seen)
                 (let ((cdir (file-name-concat dir-slash child)))
                   (push (list :name child
                               :parent (nth 0 parts)
@@ -399,26 +518,13 @@ Returns plists `(:name :parent :idx :unique-name :state-dir :decommissioned)'."
                               (file-exists-p
                                (file-name-concat cdir "DECOMMISSIONED")))
                         result))))))))
-    (when (file-directory-p instances-host)
-      (dolist (ctrl (directory-files instances-host t directory-files-no-dot-files-regexp))
-        (let ((workers (file-name-as-directory
-                        (expand-file-name (file-name-concat ctrl sprite--workers-directory)))))
-          (when (and (file-directory-p workers)
-                     (not (equal workers own-dir)))
-            (dolist (child (directory-files workers nil nil t))
-              (when-let* ((parts (sprite--parse-full-name child)))
-                (let* ((wroot (file-name-concat workers child))
-                       (daemon-dir (file-name-concat wroot sprite--instance-daemon-directory)))
-                  (push (list :name child
-                              :parent (nth 0 parts)
-                              :idx (nth 1 parts)
-                              :unique-name (nth 2 parts)
-                              :state-dir daemon-dir
-                              :root-dir wroot
-                              :decommissioned
-                              (file-exists-p
-                               (file-name-concat daemon-dir "DECOMMISSIONED")))
-                        result))))))))
+    (dolist (wr (sprite--discover-worker-roots host))
+      (let ((name (plist-get wr :name))
+            (parent (plist-get wr :parent)))
+        (when (and (not (equal parent self))
+                   (not (gethash name seen)))
+          (puthash name t seen)
+          (push wr result))))
     (nreverse result)))
 
 (defun sprite--merge-process-and-endpoint (s proc ep)
@@ -443,19 +549,39 @@ Returns plists `(:name :parent :idx :unique-name :state-dir :decommissioned)'."
             (if (plist-get ep :live) 'running 'dead))))
   s)
 
-(defun sprite-discover-all-instances (&optional include-decommissioned)
-  "Return `sprite' structs for all Emacs instances visible on this system.
-Includes the current instance (`origin' `'self'), this instance's managed
-sprites (`origin' nil), other daemons' sprites (`origin' `'other-sprite'),
-external Emacs daemons (`origin' `'external-daemon'), and standalone
-external Emacs processes (`origin' `'external-process').
-Does not mutate `sprite--registry'.  When INCLUDE-DECOMMISSIONED is
-non-nil, include decommissioned sprites for this and other daemons."
+(defun sprite--discover-endpoints-fast ()
+  "Discover Emacs server sockets and TCP auth files without network probes."
+  (let ((auth-dir (or (bound-and-true-p server-auth-dir)
+                      (locate-user-emacs-file "server")))
+        (sock-dir (or (bound-and-true-p server-socket-dir)
+                      (expand-file-name (format "emacs%d" (user-uid))
+                                        (or (getenv "XDG_RUNTIME_DIR")
+                                            temporary-file-directory))))
+        endpoints)
+    (when (and auth-dir (file-directory-p auth-dir))
+      (dolist (file (directory-files auth-dir t directory-files-no-dot-files-regexp))
+        (when (file-regular-p file)
+          (push (list :name (file-name-nondirectory file)
+                      :server-type 'tcp
+                      :server-file file
+                      :live nil)
+                endpoints))))
+    (when (and sock-dir (file-directory-p sock-dir))
+      (dolist (file (directory-files sock-dir t directory-files-no-dot-files-regexp))
+        (when (eq 'socket (file-attribute-type (file-attributes file)))
+          (push (list :name (file-name-nondirectory file)
+                      :server-type 'socket
+                      :server-file file
+                      :live nil)
+                endpoints))))
+    (nreverse endpoints)))
+
+(defun sprite--discover-instances-with-endpoints (endpoints &optional include-decommissioned)
+  "Build `sprite' structs for all visible instances using ENDPOINTS."
   (sprite--discover-and-sync-registry)
   (let* ((self-name (sprite-instance-name))
          (self-pid (emacs-pid))
          (procs (sprite--list-emacs-processes))
-         (endpoints (sprite--discover-server-endpoints))
          (other-dirs (sprite--discover-other-state-dirs))
          (proc-by-name (make-hash-table :test #'equal))
          (proc-by-pid (make-hash-table :test #'eql))
@@ -507,6 +633,7 @@ non-nil, include decommissioned sprites for this and other daemons."
                      :running-status (sprite-running-status s)
                      :startup (sprite-startup s)
                      :suspended (sprite-suspended s)
+                     :lifecycle (sprite-effective-lifecycle s)
                      :tags (copy-sequence (sprite-tags s))
                      :origin nil)))
           (sprite--merge-process-and-endpoint
@@ -529,6 +656,8 @@ non-nil, include decommissioned sprites for this and other daemons."
                     :parent (plist-get od :parent)
                     :unique-name (plist-get od :unique-name)
                     :state-dir (plist-get od :state-dir)
+                    :root-dir (plist-get od :root-dir)
+                    :lifecycle (plist-get od :lifecycle)
                     :running-status (when decomm 'decommissioned)
                     :origin 'other-sprite)))
             (sprite--merge-process-and-endpoint
@@ -582,6 +711,24 @@ non-nil, include decommissioned sprites for this and other daemons."
             (push s entries)))))
     (nreverse entries)))
 
+(defun sprite-discover-all-instances (&optional include-decommissioned)
+  "Return `sprite' structs for all Emacs instances visible on this system.
+Includes the current instance (`origin' `'self'), this instance's managed
+sprites (`origin' nil), other daemons' sprites (`origin' `'other-sprite'),
+external Emacs daemons (`origin' `'external-daemon'), and standalone
+external Emacs processes (`origin' `'external-process').
+Does not mutate `sprite--registry'.  When INCLUDE-DECOMMISSIONED is
+non-nil, include decommissioned sprites for this and other daemons."
+  (sprite--discover-instances-with-endpoints
+   (sprite--discover-server-endpoints) include-decommissioned))
+
+(defun sprite-discover-all-instances-fast (&optional include-decommissioned)
+  "Return `sprite' structs without TCP probes or `emacsclient' calls.
+Non-blocking counterpart to `sprite-discover-all-instances' suitable for
+immediate UI rendering."
+  (sprite--discover-instances-with-endpoints
+   (sprite--discover-endpoints-fast) include-decommissioned))
+
 ;;;; Definitions — declared sub-sprite instances
 
 (defun sprite--provisional-p (s)
@@ -589,28 +736,33 @@ non-nil, include decommissioned sprites for this and other daemons."
 Provisional entries carry a `startup' value but have no numeric index."
   (and (sprite-startup s) (null (sprite-idx s))))
 
-(cl-defun sprite-define (&key unique-name (parent (sprite-instance-name)) (startup 'idle) tags)
+(cl-defun sprite-define (&key unique-name (parent (sprite-instance-name)) (startup 'idle) tags lifecycle)
   "Declare that a sprite named UNIQUE-NAME should exist under PARENT.
 STARTUP controls creation when absent:
   `sync'  — create immediately when `sprite-defs-activate' runs.
   `idle'  — create on the next Emacs idle period after activation.
 Optional TAGS attaches role tags (e.g. `pool' or `dedicated').
+Optional LIFECYCLE sets the lifecycle class; `ephemeral' is rejected.
 Definitions persist across sessions via savehist.  Returns the
 provisional sprite struct."
   (unless unique-name
     (user-error "sprite-define: :unique-name is required"))
-  (let* ((key (format "%s.%s" parent unique-name))
+  (let* ((norm-tags (sprite--normalize-tags tags))
+         (lc (sprite--resolve-lifecycle lifecycle norm-tags startup))
+         (key (format "%s.%s" parent unique-name))
          (s (or (sprite--registry-get key)
                 (sprite--make :name key :parent parent :unique-name unique-name))))
     (setf (sprite-startup s) startup)
-    (when tags
-      (setf (sprite-tags s) (sprite--normalize-tags tags)))
+    (setf (sprite-lifecycle s) lc)
+    (when norm-tags
+      (setf (sprite-tags s) norm-tags))
     (sprite--registry-put s)
     s))
 
 (defun sprite--definition-needs-idle-p (s self)
   "Return non-nil when definition S for SELF still awaits idle activation."
   (and (equal (sprite-parent s) self)
+       (not (sprite-ephemeral-p s))
        (or (and (sprite--provisional-p s) (eq (sprite-startup s) 'idle))
            (and (sprite--full-name-p (sprite-name s))
                 (eq (sprite-startup s) 'idle)
@@ -673,6 +825,7 @@ decommissioned sprites."
      (lambda (r)
        (when (and (sprite--full-name-p (sprite-name r))
                   (sprite-startup r)
+                  (not (sprite-ephemeral-p r))
                   (equal (sprite-parent r) self))
          (sprite--ensure-promoted-definition r)))
      (sprite--registry-all))))
@@ -869,38 +1022,73 @@ NAME cannot be resolved."
 
 (defun sprite--worker-root-for (full-name &optional s)
   "Resolve and validate worker root directory for FULL-NAME and struct S."
-  (let ((recorded (and s (sprite-root-dir s))))
+  (let* ((recorded (and s (sprite-root-dir s)))
+         (lc (and s (sprite-effective-lifecycle s)))
+         (existing (unless recorded (sprite--find-existing-worker-root full-name))))
     (cond
      (recorded
       (sprite--validate-instance-directory recorded))
-     ((eq (sprite--effective-state-layout) 'directory)
-      (sprite-instance-root full-name))
+     (existing
+      (sprite--validate-instance-directory existing))
+     ((or (sprite--lifecycle-isolated-p lc)
+          (eq (sprite--effective-state-layout) 'directory))
+      (sprite-instance-root full-name lc))
      (t nil))))
 
 (defun sprite--ensure-state-dir (full-name)
   "Create the state directory for FULL-NAME if it does not exist.
-In `directory' layout, also ensures `state/', `daemon/', and `config/'
-exist beneath the worker root.  Returns the daemon state directory path."
+In isolated (`directory', `ephemeral', or `pool') layout, also ensures
+`state/', `daemon/', and `config/' exist beneath the worker root.
+Returns the daemon state directory path."
   (let* ((s (sprite--registry-get full-name))
+         (lc (and s (sprite-effective-lifecycle s)))
          (root (sprite--worker-root-for full-name s))
          (dir (if root
                   (directory-file-name
                    (file-name-concat root sprite--instance-daemon-directory))
-                (sprite-state-directory :full-name full-name))))
+                (if lc
+                    (sprite-state-directory :full-name full-name :lifecycle lc)
+                  (sprite-state-directory :full-name full-name)))))
     (if root
         (dolist (sub (list sprite--instance-state-directory
                            sprite--instance-daemon-directory
                            sprite--instance-config-directory))
           (make-directory (file-name-concat root sub) t))
       (make-directory dir t))
+    (when lc
+      (sprite--write-lifecycle-file full-name lc dir))
     dir))
+
+(defun sprite--reap-ephemeral-if-dead (full-name)
+  "Automatically wipe FULL-NAME if it is `ephemeral' and no longer running."
+  (when-let* ((s (sprite--registry-get full-name))
+              ((sprite-ephemeral-p s))
+              ((not (sprite--starting-p full-name)))
+              ((not (member full-name (sprite-protected-names)))))
+    (unless (sprite--running-p full-name)
+      (condition-case nil
+          (sprite-wipe-owned full-name :allow-non-decommissioned t)
+        (error nil)))))
+
+(defun sprite--attach-ephemeral-sentinel (proc full-name)
+  "Attach exit sentinel on PROC to auto-wipe ephemeral sprite FULL-NAME."
+  (when (and (processp proc) (sprite-ephemeral-p full-name))
+    (set-process-sentinel
+     proc
+     (lambda (p _event)
+       (when (memq (process-status p) '(exit signal))
+         (when (and (sprite-ephemeral-p full-name)
+                    (not (sprite--starting-p full-name)))
+           (sprite--reap-ephemeral-if-dead full-name)))))))
 
 (defun sprite--spawn (full-name)
   "Low-level: start an Emacs daemon named FULL-NAME.
 Returns the sprite struct with `start-time' set.  Updates the registry
-and propagates any owned worker root via scoped `process-environment'."
+and propagates any owned worker root and lifecycle via scoped
+`process-environment'."
   (let* ((s (or (sprite--registry-get full-name)
                 (sprite--make-from-state-dir full-name)))
+         (lc (sprite-effective-lifecycle s))
          (root (sprite--worker-root-for full-name s))
          (log-buf (get-buffer-create (sprite--log-buffer-name full-name))))
     (when root
@@ -913,6 +1101,8 @@ and propagates any owned worker root via scoped `process-environment'."
                          sprite--instance-daemon-directory
                          sprite--instance-config-directory))
         (make-directory (file-name-concat root sub) t)))
+    (when lc
+      (sprite--write-lifecycle-file full-name lc (sprite-state-dir s)))
     (let* ((process-environment (copy-sequence process-environment))
            (init-dir (file-name-as-directory (expand-file-name user-emacs-directory)))
            (default-init (file-name-as-directory (expand-file-name "~/.emacs.d/")))
@@ -921,6 +1111,7 @@ and propagates any owned worker root via scoped `process-environment'."
            (proc (progn
                    (setenv sprite--instance-root-env root)
                    (setenv sprite--state-layout-env (if root "directory" "flat"))
+                   (setenv sprite--lifecycle-env (when lc (symbol-name lc)))
                    (apply #'start-process "sprite-daemon" log-buf
                           (expand-file-name invocation-name invocation-directory)
                           (concat "--daemon=" full-name)
@@ -928,21 +1119,24 @@ and propagates any owned worker root via scoped `process-environment'."
       (setf (sprite-pid s) (process-id proc))
       (setf (sprite-start-time s) (current-time))
       (sprite--registry-put s)
+      (sprite--attach-ephemeral-sentinel proc full-name)
       s)))
+
+(defun sprite-process-live-p (full-name)
+  "Return non-nil when FULL-NAME's log buffer owns a live matching PID."
+  (when-let* ((buf (get-buffer (sprite--log-buffer-name full-name)))
+              (proc (get-buffer-process buf))
+              ((process-live-p proc))
+              (s (sprite--registry-get full-name))
+              (pid (sprite-pid s))
+              ((= pid (process-id proc))))
+    t))
 
 (defun sprite--running-p (full-name)
   "Return t if the sprite FULL-NAME appears to be live.
-Checks whether the log buffer's associated process is still alive with a
-matching PID first; falls back to an emacsclient ping.  The ping is not
-real work, so it does not update `last-contact' (which would mark every
-checked sprite busy)."
-  (or (when-let* ((buf (get-buffer (sprite--log-buffer-name full-name)))
-                  (proc (get-buffer-process buf))
-                  ((process-live-p proc))
-                  (s (sprite--registry-get full-name))
-                  (pid (sprite-pid s))
-                  ((= pid (process-id proc))))
-        t)
+Checks `sprite-process-live-p' first; falls back to an emacsclient ping.
+The ping does not update `last-contact'."
+  (or (sprite-process-live-p full-name)
       (not (null (condition-case nil
                      (sprite--call-and-read full-name t)
                    (error nil))))))
@@ -1126,19 +1320,24 @@ readiness while preserving the existing identity and root.  Returns the
             (sprite--cancel-start-reservation full-name)))))))
 
 ;;;###autoload
-(cl-defun sprite-create (unique-name &key timeout tags)
+(cl-defun sprite-create (unique-name &key timeout tags lifecycle)
   "Spawn a new sprite daemon with UNIQUE-NAME under the current instance.
 The current instance's ID becomes the parent.  Optional TAGS assigns role
-tags such as `pool' or `dedicated'.
+tags such as `pool' or `dedicated'.  Optional LIFECYCLE sets `ephemeral',
+`pool', or `bespoke'.
 Returns the new sprite struct.
 
 Times out after TIMEOUT seconds."
   (interactive "sSprite unique name: ")
   (let* ((parent (sprite-instance-name))
-         (idx (sprite--next-idx parent))
+         (norm-tags (sprite--normalize-tags tags))
+         (lc (sprite--resolve-lifecycle lifecycle norm-tags nil))
+         (idx (sprite--next-idx parent unique-name))
          (full-name (sprite--format-full-name parent idx unique-name))
          (wait-timeout (or timeout sprite-startup-timeout))
-         (norm-tags (sprite--normalize-tags tags))
+         (root-dir (when (or (sprite--lifecycle-isolated-p lc)
+                             (eq (sprite--effective-state-layout) 'directory))
+                     (sprite-instance-root full-name lc)))
          succeeded)
     (when (sprite--decommissioned-p full-name)
       (user-error "Sprite %s is decommissioned and cannot be restarted" full-name))
@@ -1147,6 +1346,16 @@ Times out after TIMEOUT seconds."
     (setf (map-elt sprite--start-reservations full-name)
           (list :started (float-time)
                 :deadline (+ (float-time) wait-timeout)))
+    ;; Pre-register lifecycle/root so sprite--ensure-state-dir and sprite--spawn
+    ;; honor the resolved lifecycle immediately.
+    (sprite--registry-put
+     (sprite--make :name full-name
+                   :idx idx
+                   :parent parent
+                   :unique-name unique-name
+                   :root-dir root-dir
+                   :lifecycle lc
+                   :tags norm-tags))
     (unwind-protect
         (progn
           (sprite--ensure-state-dir full-name)
@@ -1154,7 +1363,10 @@ Times out after TIMEOUT seconds."
             (setf (sprite-spawned-by s) (buffer-name (current-buffer)))
             (when norm-tags
               (setf (sprite-tags s) norm-tags)
-              (sprite--write-tags-file full-name norm-tags))
+              (sprite--write-tags-file full-name norm-tags (sprite-state-dir s)))
+            (when lc
+              (setf (sprite-lifecycle s) lc)
+              (sprite--write-lifecycle-file full-name lc (sprite-state-dir s)))
             (sprite--registry-put s)
             (unless (sprite--wait-for-server full-name :timeout-secs wait-timeout)
               (let ((msg (format "Sprite %s did not become ready within %ds"
@@ -1167,7 +1379,9 @@ Times out after TIMEOUT seconds."
       (sprite--cancel-start-reservation full-name)
       (unless succeeded
         (when-let* ((s (sprite--registry-get full-name)))
-          (setf (sprite-running-status s) 'failed))))))
+          (setf (sprite-running-status s) 'failed))
+        (when (eq lc 'ephemeral)
+          (sprite--reap-ephemeral-if-dead full-name))))))
 
 (defun sprite--completing-read (prompt)
   "Read a sprite name from the registry using annotated completion.
@@ -1184,14 +1398,68 @@ Each candidate is annotated with index and uptime.  Specify PROMPT text."
             (sprite--registry-all))))
 
 (defun sprite-stop (name)
-  "Send (kill-emacs) to sprite NAME via emacsclient and mark it suspended."
+  "Send (kill-emacs) to sprite NAME via emacsclient and mark it suspended.
+For `ephemeral' sprites, auto-wipes owned state once the process exits."
   (interactive (list (sprite--completing-read "Stop sprite: ")))
-  (let ((full-name (sprite--resolve-name name)))
+  (let* ((full-name (sprite--resolve-name name))
+         (ephemeral-p (sprite-ephemeral-p full-name)))
     (when-let* ((s (sprite--registry-get full-name)))
       (setf (sprite-suspended s) t
             (sprite-running-status s) 'suspended))
     (sprite--cancel-start-reservation full-name)
-    (with-sprite full-name (kill-emacs))))
+    (with-sprite full-name (kill-emacs))
+    (when ephemeral-p
+      (sprite--reap-ephemeral-if-dead full-name))))
+
+(defun sprite-restart-async (name callback)
+  "Restart sprite NAME asynchronously without blocking.
+Invokes CALLBACK with `(:name FULL :status ok|error :error MSG)'."
+  (condition-case err
+      (let ((full-name (sprite--resolve-name name)))
+        (when (sprite--decommissioned-p full-name)
+          (user-error "Cannot restart decommissioned sprite: %s" full-name))
+        (sprite-stop-async
+         full-name
+         (lambda (_res)
+           (condition-case serr
+               (progn
+                 (sprite--ensure-state-dir full-name)
+                 (sprite--spawn full-name)
+                 (when-let* ((s (sprite--registry-get full-name)))
+                   (setf (sprite-start-time s) (current-time)
+                         (sprite-suspended s) nil
+                         (sprite-running-status s) 'starting))
+                 (funcall callback (list :name full-name :status 'ok)))
+             (error
+              (funcall callback (list :name full-name :status 'error
+                                      :error (error-message-string serr))))))))
+    (error
+     (funcall callback (list :name name :status 'error
+                             :error (error-message-string err))))))
+
+(defun sprite-decommission-async (name callback)
+  "Decommission sprite NAME asynchronously without blocking.
+Stops NAME, writes DECOMMISSIONED marker, and invokes CALLBACK with plist."
+  (condition-case err
+      (let ((full-name (sprite--resolve-name name)))
+        (sprite-stop-async
+         full-name
+         (lambda (_res)
+           (condition-case serr
+               (progn
+                 (sprite--ensure-state-dir full-name)
+                 (unless (sprite--write-decommissioned-file full-name)
+                   (error "Failed to write DECOMMISSIONED file for %s" full-name))
+                 (when-let* ((s (sprite--registry-get full-name)))
+                   (setf (sprite-last-contact s) (current-time)
+                         (sprite-running-status s) 'decommissioned))
+                 (funcall callback (list :name full-name :status 'ok)))
+             (error
+              (funcall callback (list :name full-name :status 'error
+                                      :error (error-message-string serr))))))))
+    (error
+     (funcall callback (list :name name :status 'error
+                             :error (error-message-string err))))))
 
 ;;;###autoload
 (cl-defun sprite-resume (name &key timeout)
@@ -1580,10 +1848,210 @@ wiped full sprite names."
                     (car parts)
                     (bound-and-true-p server-name)))))
 
+(defun sprite--wipe-server-files (full-name)
+  "Delete non-protected server auth/socket files matching FULL-NAME.
+Returns list of deleted paths."
+  (let ((protected (sprite-protected-names))
+        removed)
+    (unless (member full-name protected)
+      (dolist (dir (list (bound-and-true-p server-auth-dir)
+                         (bound-and-true-p server-socket-dir)))
+        (when (and dir (file-directory-p dir)
+                   (not (file-symlink-p (directory-file-name dir))))
+          (let ((f (expand-file-name full-name dir)))
+            (when (and (file-exists-p f)
+                       (not (file-symlink-p f))
+                       (sprite--canonical-containment-p f dir))
+              (condition-case nil
+                  (progn
+                    (delete-file f)
+                    (push f removed))
+                (error nil)))))))
+    (nreverse removed)))
+
+(defun sprite--collect-flat-owned-paths (full-name)
+  "Collect exact-suffix flat state artifacts for FULL-NAME.
+Returns `(:paths LIST :unknown LIST :symlinks LIST)'."
+  (if (fboundp 'sprite-state--flat-files-for-instance)
+      (sprite-state--flat-files-for-instance full-name)
+    (list :paths nil :unknown nil :symlinks nil)))
+
+(defun sprite--delete-flat-artifact (path state-root)
+  "Delete flat file or directory PATH strictly under STATE-ROOT without symlinks.
+Returns `(:removed LIST :failed LIST :symlinks LIST)'."
+  (let (removed failed symlinks)
+    (cond
+     ((not (file-exists-p path)) nil)
+     ((file-symlink-p (directory-file-name path))
+      (push (directory-file-name path) symlinks))
+     ((not (sprite--canonical-containment-p path state-root))
+      (push (cons path "Path escapes state root") failed))
+     ((file-directory-p path)
+      (let ((tree (sprite--collect-tree-without-symlinks path state-root)))
+        (setq symlinks (append symlinks (plist-get tree :symlinks)))
+        (if (plist-get tree :symlinks)
+            (push (cons path "Directory contains symlinks") failed)
+          (let ((r (sprite--delete-owned-paths
+                    (append (plist-get tree :files)
+                            (plist-get tree :dirs)
+                            (list (directory-file-name path)))
+                    state-root)))
+            (setq removed (plist-get r :removed)
+                  failed (plist-get r :failed))))))
+     (t
+      (condition-case err
+          (progn
+            (delete-file path)
+            (push path removed))
+        (error (push (cons path (error-message-string err)) failed)))))
+    (list :removed removed :failed failed :symlinks symlinks)))
+
+;;;###autoload
+(cl-defun sprite-wipe-owned (name &key dry-run preview report force-flat allow-non-decommissioned)
+  "Wipe owned directory or exact-suffix flat artifacts for NAME.
+Verifies NAME is not running, not protected (`self'/parent), and that
+all deleted paths remain contained within `sprite-state-root' or
+`sprite-sprites-root' without following symlinks.  Ephemeral sprites or
+calls with ALLOW-NON-DECOMMISSIONED do not require a DECOMMISSIONED
+marker.  When FORCE-FLAT is non-nil, also wipe exact-suffix flat
+artifacts even when a directory root exists."
+  (let* ((full-name (if (sprite--full-name-p name) name (sprite--resolve-name name)))
+         (s (sprite--registry-get full-name))
+         (root (sprite--worker-root-for full-name s))
+         (ephemeral-p (sprite-ephemeral-p full-name))
+         (protected-p (member full-name (sprite-protected-names)))
+         (running-p (and (not protected-p) (sprite--running-p full-name)))
+         (decomm-p (sprite--decommissioned-p full-name))
+         (flat-info (when (or (not root) force-flat)
+                      (sprite--collect-flat-owned-paths full-name)))
+         (flat-paths (plist-get flat-info :paths))
+         (flat-unknown (plist-get flat-info :unknown))
+         (flat-symlinks (plist-get flat-info :symlinks))
+         (dir-plan (when root
+                     (let ((p (sprite--collect-owned-wipe-plan full-name)))
+                       (when (and (or ephemeral-p allow-non-decommissioned)
+                                  (not running-p)
+                                  (not protected-p)
+                                  (not (plist-get p :eligible-p))
+                                  (string-prefix-p "Sprite is not decommissioned:"
+                                                   (or (plist-get p :reason) "")))
+                         (plist-put p :eligible-p t)
+                         (plist-put p :reason nil))
+                       p)))
+         (reason (cond
+                  (protected-p (format "Cannot wipe protected instance: %s" full-name))
+                  (running-p (format "Cannot wipe running sprite: %s" full-name))
+                  ((and (not ephemeral-p)
+                        (not allow-non-decommissioned)
+                        (not decomm-p))
+                   (format "Sprite is not decommissioned: %s" full-name))
+                  ((and dir-plan (not (plist-get dir-plan :eligible-p)))
+                   (plist-get dir-plan :reason))))
+         (plan (list :name full-name
+                     :layout (if root 'directory 'flat)
+                     :root root
+                     :dir-plan dir-plan
+                     :flat-paths flat-paths
+                     :unknown (append (and dir-plan (plist-get dir-plan :unknown))
+                                      flat-unknown)
+                     :symlinks (append (and dir-plan (plist-get dir-plan :symlinks))
+                                       flat-symlinks)
+                     :eligible-p (null reason)
+                     :reason reason)))
+    (if dry-run
+        plan
+      (unless (plist-get plan :eligible-p)
+        (user-error "%s" (plist-get plan :reason)))
+      (when preview
+        (unless (and (equal (plist-get preview :name) full-name)
+                     (equal (plist-get preview :root) root)
+                     (equal (plist-get preview :symlinks) (plist-get plan :symlinks))
+                     (equal (plist-get preview :unknown) (plist-get plan :unknown)))
+          (user-error "Stale cleanup preview for %s; refresh before wiping" full-name)))
+      (let (removed failed symlinks)
+        ;; Execute directory/daemon cleanup when present or flat marker dir exists.
+        (let ((dplan (or dir-plan
+                         (when (file-directory-p (sprite-state-directory :full-name full-name))
+                           (let ((p (sprite--collect-owned-wipe-plan full-name)))
+                             (when (or ephemeral-p allow-non-decommissioned)
+                               (plist-put p :eligible-p t)
+                               (plist-put p :reason nil))
+                             p)))))
+          (when dplan
+            (let ((dr (sprite--wipe-execute-plan dplan)))
+              (setq removed (append removed (plist-get dr :removed))
+                    failed (append failed (plist-get dr :failed))
+                    symlinks (append symlinks (plist-get dr :symlinks))))))
+        ;; Execute exact-suffix flat artifact cleanup.
+        (let ((state-root (sprite-state-root)))
+          (dolist (fp flat-paths)
+            (let ((fr (sprite--delete-flat-artifact fp state-root)))
+              (setq removed (append removed (plist-get fr :removed))
+                    failed (append failed (plist-get fr :failed))
+                    symlinks (append symlinks (plist-get fr :symlinks))))))
+        ;; Clean server files, log buffer, and registry if fully clean.
+        (let ((server-removed (when (null failed)
+                                (sprite--wipe-server-files full-name))))
+          (setq removed (append removed server-removed)))
+        (when (and (null failed)
+                   (null (plist-get plan :unknown))
+                   (null (plist-get plan :symlinks))
+                   (null symlinks))
+          (sprite--registry-remove full-name)
+          (when-let* ((buf (get-buffer (sprite--log-buffer-name full-name))))
+            (let ((proc (get-buffer-process buf)))
+              (when (or (null proc) (not (process-live-p proc)))
+                (kill-buffer buf)))))
+        (let ((res (list :name full-name
+                         :status (if (or failed (plist-get plan :unknown)
+                                         (plist-get plan :symlinks) symlinks)
+                                     'partial
+                                   'ok)
+                         :removed removed
+                         :failed failed
+                         :unknown (plist-get plan :unknown)
+                         :symlinks (seq-uniq (append (plist-get plan :symlinks) symlinks))
+                         :registry-retained (not (null (sprite--registry-get full-name))))))
+          (when (and (not report) failed)
+            (error "Partial wipe failure for %s: %S" full-name failed))
+          (if report res full-name))))))
+
+;;;###autoload
+(cl-defun sprite-wipe-owned-async (name callback &key dry-run preview report force-flat allow-non-decommissioned)
+  "Non-blocking counterpart to `sprite-wipe-owned'.
+Probes liveness via `sprite--running-p-async' before deleting and
+invokes CALLBACK with the result plist (or error plist)."
+  (let ((full-name (condition-case _
+                       (if (sprite--full-name-p name) name (sprite--resolve-name name))
+                     (error name))))
+    (if (member full-name (sprite-protected-names))
+        (funcall callback (list :name full-name :status 'error
+                                :error (format "Cannot wipe protected instance: %s" full-name)))
+      (sprite--running-p-async
+       full-name
+       (lambda (alive)
+         (if alive
+             (funcall callback (list :name full-name :status 'error
+                                     :error (format "Cannot wipe running sprite: %s" full-name)))
+           (condition-case err
+               (cl-letf (((symbol-function 'sprite--running-p) (lambda (_) nil)))
+                 (let ((res (sprite-wipe-owned
+                             full-name
+                             :dry-run dry-run
+                             :preview preview
+                             :report (or report t)
+                             :force-flat force-flat
+                             :allow-non-decommissioned allow-non-decommissioned)))
+                   (funcall callback res)))
+             (error
+              (funcall callback (list :name full-name :status 'error
+                                      :error (error-message-string err)))))))))))
+
 (defun sprite--stale-state-reason (full)
   "Return reason string when FULL's state dir holds only staleness, else nil.
 A directory is stale when it is a real directory (not a symlink)
-containing either nothing or only a DECOMMISSIONED marker."
+containing either nothing or only a DECOMMISSIONED marker, or belongs to
+an `ephemeral' sprite."
   (let* ((dir (sprite-state-directory :full-name full))
          (files (and (file-directory-p dir)
                      (not (file-symlink-p (directory-file-name dir)))
@@ -1591,6 +2059,7 @@ containing either nothing or only a DECOMMISSIONED marker."
     (cond
      ((not (file-directory-p dir)) nil)
      ((file-symlink-p (directory-file-name dir)) nil)
+     ((sprite-ephemeral-p full) "ephemeral")
      ((null files) "empty")
      ((equal files '("DECOMMISSIONED")) "decommissioned-marker-only"))))
 
@@ -1644,7 +2113,10 @@ Returns a plist with `:dry-run', `:found', `:removed', and
             (push entry found)
             (unless dry-run
               (condition-case err
-                  (progn
+                  (if (equal reason "ephemeral")
+                      (progn
+                        (sprite-wipe-owned full :allow-non-decommissioned t)
+                        (push entry removed))
                     (when (equal reason "decommissioned-marker-only")
                       (delete-file (expand-file-name "DECOMMISSIONED" dir)))
                     (delete-directory dir)
@@ -1668,78 +2140,283 @@ Returns a plist with `:dry-run', `:found', `:removed', and
           :removed removed
           :stale-server-files stale-files)))
 
-(defun sprite--fan-out-async (items fn done)
+(cl-defun sprite-fan-out-async (items fn done &key on-error)
   "Call (FN ITEM CB) for each item in ITEMS concurrently.
-Invokes DONE once with the list of results preserving ITEMS order."
-  (let* ((count (length items))
-         (results (make-vector count nil))
-         (remaining count))
+Invokes DONE once with results preserving ITEMS order.  Duplicate item
+callbacks are ignored.  If FN signals synchronously before invoking CB,
+the slot settles to nil or (funcall ON-ERROR ITEM ERR) when ON-ERROR is
+non-nil.  Exceptions from DONE propagate without redelivery."
+  (let* ((list (seq-into items 'list))
+         (count (length list)))
     (if (zerop count)
         (funcall done nil)
-      (cl-loop for item in items
-               for idx from 0
-               do (let ((i idx)
-                        (called nil))
-                    (funcall fn item
-                             (lambda (val)
-                               (unless called
-                                 (setq called t)
-                                 (aset results i val)
-                                 (cl-decf remaining)
-                                 (when (zerop remaining)
-                                   (funcall done (append results nil)))))))))))
+      (let* ((results (make-vector count nil))
+             (remaining count)
+             (dispatching t)
+             (done-called nil)
+             (maybe-finish
+              (lambda ()
+                (when (and (not dispatching) (not done-called) (zerop remaining))
+                  (setq done-called t)
+                  (funcall done (append results nil)))))
+             (idx 0))
+        (seq-do
+         (lambda (item)
+           (let* ((i idx)
+                  (called nil)
+                  (item-cb
+                   (lambda (val)
+                     (unless called
+                       (setq called t)
+                       (aset results i val)
+                       (setq remaining (1- remaining))
+                       (funcall maybe-finish)))))
+             (setq idx (1+ idx))
+             (condition-case err
+                 (funcall fn item item-cb)
+               (error
+                (unless called
+                  (funcall item-cb (when on-error (funcall on-error item err))))))))
+         list)
+        (setq dispatching nil)
+        (funcall maybe-finish)))))
+
+(defun sprite--fan-out-async (items fn done)
+  "Internal wrapper calling `sprite-fan-out-async' for ITEMS, FN, DONE."
+  (sprite-fan-out-async items fn done))
+
+(defun sprite--eval-emacsclient-async (full-name form timeout callback)
+  "Evaluate FORM in FULL-NAME via async emacsclient within TIMEOUT seconds.
+Invokes CALLBACK once with (EXIT-CODE OUTPUT), or (nil nil) on error or
+timeout.  Cleans up timer, process, and buffer before calling CALLBACK."
+  (let* ((secs (or timeout 2))
+         (buf (generate-new-buffer " *sprite-emacsclient-async*"))
+         (proc nil)
+         (timer nil)
+         (settled nil)
+         (finish (lambda (status output)
+                   (unless settled
+                     (setq settled t)
+                     (when (timerp timer)
+                       (cancel-timer timer)
+                       (setq timer nil))
+                     (when (and proc (process-live-p proc))
+                       (delete-process proc))
+                     (when (buffer-live-p buf)
+                       (kill-buffer buf))
+                     (funcall callback status output)))))
+    (condition-case nil
+        (progn
+          (setq proc
+                (make-process
+                 :name (format "sprite-eval-%s" full-name)
+                 :buffer buf
+                 :noquery t
+                 :command (append (list "emacsclient")
+                                  (sprite--emacsclient-address-args full-name)
+                                  (list "-w" (number-to-string (ceiling secs))
+                                        "--eval" (format "%S" form)))
+                 :sentinel
+                 (lambda (p _event)
+                   (when (not (process-live-p p))
+                     (funcall finish
+                              (process-exit-status p)
+                              (when (buffer-live-p buf)
+                                (with-current-buffer buf (buffer-string))))))))
+          (setq timer (run-at-time secs nil (lambda () (funcall finish nil nil)))))
+      (error (funcall finish nil nil)))))
+
+(defun sprite--probe-emacsclient-async (full-name timeout callback)
+  "Ping FULL-NAME via async emacsclient within TIMEOUT seconds.
+Invokes CALLBACK once with non-nil when the ping evaluates non-nil."
+  (sprite--eval-emacsclient-async
+   full-name t timeout
+   (lambda (status output)
+     (funcall callback
+              (and (eql status 0)
+                   (stringp output)
+                   (not (null (condition-case nil
+                                  (read output)
+                                (error nil)))))))))
+
+(defun sprite-running-p-async (full-name callback &optional timeout probe)
+  "Check asynchronously whether sprite FULL-NAME appears to be live.
+Checks `sprite-process-live-p' first (no I/O); otherwise calls PROBE
+\(FULL-NAME TIMEOUT CB) or `sprite--probe-emacsclient-async'.  TIMEOUT
+defaults to 2 seconds.  Invokes CALLBACK once with non-nil if live."
+  (let* ((called nil)
+         (finish (lambda (alive)
+                   (unless called
+                     (setq called t)
+                     (funcall callback (and alive t))))))
+    (if (sprite-process-live-p full-name)
+        (funcall finish t)
+      (condition-case nil
+          (if probe
+              (funcall probe full-name (or timeout 2) finish)
+            (sprite--probe-emacsclient-async full-name (or timeout 2) finish))
+        (error (funcall finish nil))))))
 
 (defun sprite--running-p-async (full-name callback &optional timeout)
-  "Check asynchronously whether sprite FULL-NAME appears to be live.
-Checks the log buffer's live process PID first (no I/O); otherwise spawns
-a non-blocking `emacsclient' ping bounded by TIMEOUT seconds (default 2).
-Invokes CALLBACK once with non-nil if live, nil otherwise."
-  (if (when-let* ((buf (get-buffer (sprite--log-buffer-name full-name)))
-                  (proc (get-buffer-process buf))
-                  ((process-live-p proc))
-                  (s (sprite--registry-get full-name))
-                  (pid (sprite-pid s))
-                  ((= pid (process-id proc))))
-        t)
-      (funcall callback t)
-    (let* ((secs (or timeout 2))
-           (buf (generate-new-buffer " *sprite-running-probe*"))
-           (proc nil)
-           (timer nil)
-           (settled nil)
-           (finish (lambda (alive)
-                     (unless settled
-                       (setq settled t)
-                       (when (timerp timer)
-                         (cancel-timer timer)
-                         (setq timer nil))
-                       (when (and proc (process-live-p proc))
-                         (delete-process proc))
-                       (when (buffer-live-p buf)
-                         (kill-buffer buf))
-                       (funcall callback alive)))))
-      (condition-case nil
+  "Internal wrapper calling `sprite-running-p-async' for FULL-NAME."
+  (sprite-running-p-async full-name callback timeout))
+
+(defun sprite--wait-ready-poll-async (full-name timeout callback)
+  "Poll FULL-NAME for readiness up to TIMEOUT seconds without blocking.
+Calls CALLBACK once with non-nil when ready or nil on timeout.  Returns
+a zero-argument cancel function."
+  (let ((deadline (+ (float-time) (or timeout sprite-startup-timeout)))
+        (done nil)
+        (timer nil))
+    (letrec ((step
+              (lambda ()
+                (setq timer nil)
+                (unless done
+                  (sprite--probe-emacsclient-async
+                   full-name 2
+                   (lambda (alive)
+                     (unless done
+                       (cond
+                        (alive
+                         (setq done t)
+                         (funcall callback t))
+                        ((>= (float-time) deadline)
+                         (setq done t)
+                         (funcall callback nil))
+                        (t
+                         (setq timer (run-at-time 0.2 nil step)))))))))))
+      (funcall step)
+      (lambda ()
+        (setq done t)
+        (when (timerp timer)
+          (cancel-timer timer)
+          (setq timer nil))))))
+
+(cl-defun sprite-create-async (unique-name callback &key timeout tags lifecycle wait-ready)
+  "Spawn a new sprite daemon with UNIQUE-NAME without blocking.
+TIMEOUT defaults to `sprite-startup-timeout'.  Optional TAGS assigns role
+tags.  Optional LIFECYCLE sets `ephemeral', `pool', or `bespoke'.
+Optional WAIT-READY is (FULL-NAME TIMEOUT CB) overriding default
+readiness polling.  Calls CALLBACK once with (:ok SPRITE) or
+\(:error MESSAGE).  Returns a zero-argument cancel function."
+  (let* ((parent (sprite-instance-name))
+         (norm-tags (sprite--normalize-tags tags))
+         (lc (sprite--resolve-lifecycle lifecycle norm-tags nil))
+         (idx (sprite--next-idx parent unique-name))
+         (full-name (sprite--format-full-name parent idx unique-name))
+         (wait-secs (or timeout sprite-startup-timeout))
+         (root-dir (when (or (sprite--lifecycle-isolated-p lc)
+                             (eq (sprite--effective-state-layout) 'directory))
+                     (sprite-instance-root full-name lc)))
+         (settled nil)
+         (poll-cancel nil)
+         (finish (lambda (res)
+                   (unless settled
+                     (setq settled t)
+                     (funcall callback res)))))
+    (cond
+     ((sprite--decommissioned-p full-name)
+      (funcall finish
+               (list :error (format "Sprite %s is decommissioned and cannot be restarted"
+                                    full-name)))
+      #'ignore)
+     ((sprite--starting-p full-name)
+      (funcall finish
+               (list :error (format "Sprite %s already has a start in flight" full-name)))
+      #'ignore)
+     (t
+      (setf (map-elt sprite--start-reservations full-name)
+            (list :started (float-time) :deadline (+ (float-time) wait-secs)))
+      (sprite--registry-put
+       (sprite--make :name full-name
+                     :idx idx
+                     :parent parent
+                     :unique-name unique-name
+                     :root-dir root-dir
+                     :lifecycle lc
+                     :tags norm-tags))
+      (condition-case err
           (progn
-            (setq proc
-                  (make-process
-                   :name (format "sprite-running-probe-%s" full-name)
-                   :buffer buf
-                   :noquery t
-                   :command (append (list "emacsclient")
-                                    (sprite--emacsclient-address-args full-name)
-                                    (list "-w" (number-to-string (ceiling secs))
-                                          "--eval" "t"))
-                   :sentinel (lambda (p _event)
-                               (when (not (process-live-p p))
-                                 (funcall finish
-                                          (and (= 0 (process-exit-status p))
-                                               (buffer-live-p buf)
-                                               (not (null (condition-case nil
-                                                              (read (with-current-buffer buf
-                                                                      (buffer-string)))
-                                                            (error nil))))))))))
-            (setq timer (run-at-time secs nil (lambda () (funcall finish nil)))))
-        (error (funcall finish nil))))))
+            (sprite--ensure-state-dir full-name)
+            (let* ((s (sprite--spawn full-name))
+                   (on-ready
+                   (lambda (ready)
+                     (unless settled
+                       (sprite--cancel-start-reservation full-name)
+                       (if ready
+                           (progn
+                             (sprite--clear-start-failure full-name)
+                             (funcall finish
+                                      (list :ok (or (sprite--registry-get full-name) s))))
+                         (let ((msg (format "Sprite %s did not become ready within %ds"
+                                            full-name wait-secs)))
+                           (sprite--record-start-failure full-name msg 'timeout)
+                           (when-let* ((cur (sprite--registry-get full-name)))
+                             (setf (sprite-running-status cur) 'failed))
+                           (funcall finish (list :error msg))))))))
+              (setf (sprite-spawned-by s) (buffer-name (current-buffer)))
+              (when norm-tags
+                (setf (sprite-tags s) norm-tags)
+                (sprite--write-tags-file full-name norm-tags))
+              (sprite--registry-put s)
+              (setq poll-cancel
+                    (if wait-ready
+                        (funcall wait-ready full-name wait-secs on-ready)
+                      (sprite--wait-ready-poll-async full-name wait-secs on-ready)))
+              (lambda ()
+                (unless settled
+                  (setq settled t)
+                  (when (functionp poll-cancel)
+                    (funcall poll-cancel))
+                  (sprite--cancel-start-reservation full-name)))))
+        (error
+         (sprite--cancel-start-reservation full-name)
+         (when-let* ((s (sprite--registry-get full-name)))
+           (setf (sprite-running-status s) 'failed))
+         (funcall finish (list :error (error-message-string err)))
+         #'ignore))))))
+
+(cl-defun sprite-stop-async (full-name callback &key send-kill)
+  "Mark FULL-NAME suspended and send (kill-emacs) without blocking.
+Optional SEND-KILL is (FULL-NAME FORM TIMEOUT CB) overriding the default
+async emacsclient transport.  For `ephemeral' sprites, auto-wipes owned
+state once stopped.  Calls CALLBACK once with t."
+  (let ((ephemeral-p (sprite-ephemeral-p full-name)))
+    (when-let* ((s (sprite--registry-get full-name)))
+      (setf (sprite-suspended s) t
+            (sprite-running-status s) 'suspended))
+    (sprite--cancel-start-reservation full-name)
+    (let* ((called nil)
+           (finish (lambda (_val)
+                     (unless called
+                       (setq called t)
+                       (if (and ephemeral-p (not send-kill))
+                           (sprite--running-p-async
+                            full-name
+                            (lambda (alive)
+                              (unless alive
+                                (condition-case nil
+                                    (sprite-wipe-owned full-name :allow-non-decommissioned t)
+                                  (error nil)))
+                              (funcall callback t)))
+                         (funcall callback t))))))
+      (if send-kill
+          (funcall send-kill full-name '(kill-emacs) 5 finish)
+        (sprite--eval-emacsclient-async full-name '(kill-emacs) 5
+                                        (lambda (_s _o) (funcall finish t)))))))
+
+(defun sprite-restart-spawn (full-name)
+  "Spawn a fresh daemon for FULL-NAME without calling blocking `sprite-stop'.
+Rejects decommissioned sprites and updates `start-time' on success."
+  (when (sprite--decommissioned-p full-name)
+    (user-error "Cannot restart decommissioned sprite: %s" full-name))
+  (let ((s (sprite--registry-get full-name)))
+    (sprite--ensure-state-dir full-name)
+    (sprite--spawn full-name)
+    (let ((fresh (sprite--registry-get full-name)))
+      (when (and s fresh)
+        (setf (sprite-start-time fresh) (current-time)))
+      fresh)))
 
 (defun sprite--server-file-refused-p-async (file callback &optional timeout)
   "Probe TCP server FILE without blocking; call CALLBACK non-nil if refused.
@@ -1806,7 +2483,7 @@ Calls CALLBACK with the list of refused files in `server-auth-dir'."
             (seq-filter
              (lambda (f) (not (member (file-name-nondirectory f) protected)))
              (directory-files server-auth-dir t directory-files-no-dot-files-regexp))))
-      (sprite--fan-out-async
+      (sprite-fan-out-async
        candidates
        (lambda (f cb)
          (sprite--server-file-refused-p-async
@@ -1849,7 +2526,10 @@ Invokes CALLBACK once with a plist containing `:dry-run', `:found',
                     (push entry found)
                     (unless dry-run
                       (condition-case err
-                          (progn
+                          (if (equal reason "ephemeral")
+                              (progn
+                                (sprite-wipe-owned full :allow-non-decommissioned t)
+                                (push entry removed))
                             (when (equal reason "decommissioned-marker-only")
                               (delete-file (expand-file-name "DECOMMISSIONED" dir)))
                             (delete-directory dir)
@@ -1873,7 +2553,7 @@ Invokes CALLBACK once with a plist containing `:dry-run', `:found',
                                :removed (nreverse removed)
                                :stale-server-files stale-files
                                :server-file-errors (nreverse server-file-errors))))))))
-    (sprite--fan-out-async
+    (sprite-fan-out-async
      dir-candidates
      (lambda (pair cb)
        (sprite--running-p-async
@@ -1887,7 +2567,7 @@ Invokes CALLBACK once with a plist containing `:dry-run', `:found',
        (setq stale-files files)
        (funcall finish-part)))))
 
-(defun sprite--direct-target (full-name)
+(defun sprite-direct-target (full-name)
   "Return the sprite-direct TARGET string for FULL-NAME.
 When the sprite runs with `server-use-tcp', reads its TCP server file
 via `sprite-direct-read-tcp-server-file' if present; otherwise returns
@@ -1900,6 +2580,10 @@ FULL-NAME as a Unix socket name."
              (expand-file-name full-name server-auth-dir))
             full-name))
     full-name))
+
+(defun sprite--direct-target (full-name)
+  "Internal wrapper calling `sprite-direct-target' for FULL-NAME."
+  (sprite-direct-target full-name))
 
 ;;;; Uptime formatting and remote frames
 ;;
@@ -2165,7 +2849,7 @@ also includes sibling sprite from the same parent."
 
 (defun sprite--read-tag-list (prompt &optional default)
   "Read a list of sprite tags from the minibuffer using PROMPT."
-  (let* ((known '("pool" "fleet" "future" "dedicated" "interactive" "agentic"))
+  (let* ((known '("ephemeral" "pool" "fleet" "future" "dedicated" "interactive" "agentic"))
          (raw (completing-read-multiple
                prompt known nil nil
                (when default
@@ -2223,8 +2907,8 @@ TAGS may be a symbol, string, or list of symbols/strings."
 
 (defun sprite-pool-eligible-p (sprite-or-name &optional required-tags)
   "Return non-nil when SPRITE-OR-NAME is eligible for pool/fleet/future use.
-Excludes provisional definitions, decommissioned sprites, and sprites
-carrying any tag in `sprite-dedicated-tags'.  When
+Excludes provisional definitions, decommissioned sprites, `ephemeral'
+sprites, and sprites carrying any tag in `sprite-dedicated-tags'.  When
 `sprite-pool-require-tag' is non-nil, requires at least one tag from
 `sprite-pool-tags'.  When REQUIRED-TAGS is non-nil, requires every tag
 in REQUIRED-TAGS."
@@ -2236,6 +2920,7 @@ in REQUIRED-TAGS."
            (req (sprite--normalize-tags required-tags)))
       (and (not (sprite--provisional-p s))
            (not (sprite--decommissioned-p full))
+           (not (sprite-ephemeral-p s))
            (not (seq-some (lambda (tag) (memq tag sprite-dedicated-tags)) tags))
            (or (not sprite-pool-require-tag)
                (seq-some (lambda (tag) (memq tag sprite-pool-tags)) tags))
@@ -2293,17 +2978,23 @@ Optional TAGS requires matching tags."
   (seq-find (lambda (s) (sprite--usable-p s tags))
             (sprite-resolve-list)))
 
-(defun sprite--next-worker-name (parent idx &optional start)
-  "Return first non-decommissioned \"worker-N\" name for PARENT at IDX.
-Starts searching from START (default 0), skipping any name whose full
-sprite name is already decommissioned or present in the registry."
+(defun sprite--next-worker-name (parent _idx &optional start)
+  "Return first unused \"worker-N\" name across all indices of PARENT.
+Starts searching from START (default 0), skipping any name present in
+the registry or on disk under PARENT regardless of index."
   (let ((n (or start 0))
+        (used (make-hash-table :test #'equal))
         candidate)
+    (dolist (s (sprite--registry-all))
+      (when (equal (sprite-parent s) parent)
+        (puthash (sprite-unique-name s) t used)))
+    (dolist (full (sprite--discover-state-dirs))
+      (when-let* ((parts (sprite--parse-full-name full))
+                  ((equal (car parts) parent)))
+        (puthash (caddr parts) t used)))
     (while (progn
              (setq candidate (format "worker-%d" n))
-             (let ((full (sprite--format-full-name parent idx candidate)))
-               (or (sprite--decommissioned-p full)
-                   (sprite--registry-get full))))
+             (gethash candidate used))
       (setq n (1+ n)))
     candidate))
 
@@ -2312,8 +3003,9 @@ sprite name is already decommissioned or present in the registry."
   "Return the next available pool sprite, recovering or creating one if needed.
 Reuses an idle running pool worker first, then recovers an eligible
 stopped pool worker via `sprite-ensure-running', then creates a new
-pool-tagged worker up to `sprite-max-count'.  Times out after TIMEOUT
-seconds.  Signals `user-error' if `sprite-max-count' would be exceeded."
+pool-tagged worker (`<parent>.<idx>.worker') up to `sprite-max-count'.
+Times out after TIMEOUT seconds.  Signals `user-error' if
+`sprite-max-count' would be exceeded."
   (or (sprite-get-next :tags tags)
       (let ((active-count (sprite--pool-active-count)))
         (if (>= active-count sprite-max-count)
@@ -2321,11 +3013,9 @@ seconds.  Signals `user-error' if `sprite-max-count' would be exceeded."
                         active-count sprite-max-count)
           (if-let* ((stopped (sprite--pool-stopped-candidate tags)))
               (sprite-ensure-running (sprite-name stopped) :timeout timeout)
-            (let* ((parent (sprite-instance-name))
-                   (idx (sprite--next-idx parent))
-                   (wname (sprite--next-worker-name parent idx active-count))
-                   (worker-tags (seq-uniq (cons 'pool (sprite--normalize-tags tags)))))
-              (sprite-create wname :timeout timeout :tags worker-tags)))))))
+            (let ((worker-tags (seq-uniq (cons 'pool (sprite--normalize-tags tags)))))
+              (sprite-create "worker" :timeout timeout :tags worker-tags
+                             :lifecycle 'pool)))))))
 
 ;;;###autoload
 (cl-defun sprite-get-or-create-fleet (count &key timeout tags)
@@ -2346,12 +3036,10 @@ up to `sprite-max-count' or COUNT."
              (if-let* ((stopped (sprite--pool-stopped-candidate tags used-names)))
                  (ignore-errors
                    (sprite-ensure-running (sprite-name stopped) :timeout timeout))
-               (let* ((parent (sprite-instance-name))
-                      (idx (sprite--next-idx parent))
-                      (wname (sprite--next-worker-name parent idx active-count))
-                      (worker-tags (seq-uniq (cons 'pool (sprite--normalize-tags tags)))))
+               (let ((worker-tags (seq-uniq (cons 'pool (sprite--normalize-tags tags)))))
                  (ignore-errors
-                   (sprite-create wname :timeout timeout :tags worker-tags))))))
+                   (sprite-create "worker" :timeout timeout :tags worker-tags
+                                  :lifecycle 'pool))))))
         (if acquired
             (progn
               (push (sprite-name acquired) used-names)
@@ -2382,10 +3070,8 @@ Returns the list of newly created `sprite' structs."
           (worker-tags (seq-uniq (cons 'pool (sprite--normalize-tags tags))))
           (created nil))
       (dotimes (_ to-start)
-        (let* ((parent (sprite-instance-name))
-               (idx (sprite--next-idx parent))
-               (wname (sprite--next-worker-name parent idx active-count))
-               (s (sprite-create wname :timeout timeout :tags worker-tags)))
+        (let ((s (sprite-create "worker" :timeout timeout :tags worker-tags
+                                :lifecycle 'pool)))
           (push s created)
           (cl-incf active-count)))
       (setq created (nreverse created))

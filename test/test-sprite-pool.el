@@ -211,9 +211,9 @@
       ;; sprite-list displays tags and supports tag filter.
       (let ((buf (get-buffer-create "*sprite-list-tags-test*")))
         (unwind-protect
-            (cl-letf (((symbol-function 'sprite-discover-all-instances)
+            (cl-letf (((symbol-function 'sprite-discover-all-instances-fast)
                        (lambda (&optional _) (list pool-s ded-s inter-s untagged-s)))
-                      ((symbol-function 'sprite-list--query-buffer-count) (lambda (_) 1)))
+                      ((symbol-function 'sprite-list--hydrate-async) #'ignore))
               (with-current-buffer buf
                 (sprite-list-mode)
                 (sprite-list-refresh)
@@ -395,7 +395,7 @@
         (let ((sprite-max-count 3))
           (setf (sprite-last-contact (sprite--registry-get "work.1.worker-1")) (current-time))
           (let ((s2 (sprite-get-or-create-next)))
-            (should (equal (sprite-name s2) "work.3.worker-2"))
+            (should (equal (sprite-name s2) "work.3.worker"))
             (should (equal (sprite-tags s2) '(pool)))))))))
 
 (provide 'test-sprite-pool)

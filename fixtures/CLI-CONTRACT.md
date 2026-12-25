@@ -20,7 +20,11 @@ takes the full three-segment name directly as its argument — e.g.
 `sprite start work.0.worker` — rather than inferring parent/index. Full
 name grammar: `<parent>.<idx>.<unique>`, three dot-separated segments,
 none empty, none containing a dot, `idx` numeric (mirrors
-`sprite--parse-full-name`/`sprite--full-name-p` in `sprite.el:152-166`).
+`sprite--parse-full-name`/`sprite--full-name-p` in `sprite.el`).
+In `sprite.el`, `idx` is a non-negative generation index scoped to
+`(parent, unique)` across the registry and on-disk directories (including
+un-wiped `DECOMMISSIONED` tombstones).  The wire grammar and `fullNameRE`
+are unchanged.
 
 ## Registry / state directory
 

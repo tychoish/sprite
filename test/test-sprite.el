@@ -46,12 +46,17 @@
      ,@body))
 
 (defmacro sprite-test/with-temp-state-dir (&rest body)
-  "Run BODY with sprite-state-directory redirected to a temp directory."
-  `(let ((tmpdir (make-temp-file "sprite-test-" t)))
+  "Run BODY with `user-emacs-directory' and `sprite-state-directory' isolated."
+  `(let* ((tmpdir (file-name-as-directory (make-temp-file "sprite-test-" t)))
+          (user-emacs-directory tmpdir)
+          (sprite--established-instance-root nil)
+          (sprite--established-state-layout nil)
+          (sprite--established-lifecycle nil))
      (unwind-protect
          (cl-letf (((symbol-function 'sprite-state-directory)
                     (cl-function
-                     (lambda (&key full-name)
+                     (lambda (&key full-name lifecycle)
+                       (ignore lifecycle)
                        (if full-name
                            (file-name-concat tmpdir full-name)
                          (file-name-as-directory tmpdir))))))
@@ -239,9 +244,12 @@
       (should (member "work.1.analysis" found))
       (should-not (member "not-a-sprite-name" found)))))
 (ert-deftest sprite/discover-state-dirs-empty-when-no-dir ()
-  (cl-letf (((symbol-function 'sprite-state-directory)
-             (cl-function (lambda (&key full-name) "/nonexistent-sprite-state-dir/"))))
-    (should (null (sprite--discover-state-dirs)))))
+  (sprite-test/with-temp-state-dir
+    (cl-letf (((symbol-function 'sprite-state-directory)
+               (cl-function (lambda (&key full-name lifecycle)
+                              (ignore full-name lifecycle)
+                              "/nonexistent-sprite-state-dir/"))))
+      (should (null (sprite--discover-state-dirs))))))
 (ert-deftest sprite/decommissioned-p-no-file ()
   (sprite-test/with-temp-state-dir
     (make-directory (file-name-concat (sprite-state-directory) "work.0.render"))
@@ -615,8 +623,10 @@ and `sprite-communication-fallback' is non-nil."
                            :unique-name "render")))
       (sprite--registry-put s)
       (cl-letf (((symbol-function 'sprite-list--entry-at-point) (lambda () s))
-                ((symbol-function 'sprite--running-p) (lambda (_) t))
-                ((symbol-function 'sprite-list-refresh) #'ignore))
+                ((symbol-function 'sprite--running-p-async)
+                 (lambda (_ cb &optional _t) (funcall cb t)))
+                ((symbol-function 'sprite-list-refresh) #'ignore)
+                ((symbol-function 'sprite-list--update-row-struct) #'ignore))
         (sprite-list-check)
         (should (eq 'running (sprite-running-status s)))))))
 
@@ -627,8 +637,10 @@ and `sprite-communication-fallback' is non-nil."
                            :unique-name "render")))
       (sprite--registry-put s)
       (cl-letf (((symbol-function 'sprite-list--entry-at-point) (lambda () s))
-                ((symbol-function 'sprite--running-p) (lambda (_) nil))
-                ((symbol-function 'sprite-list-refresh) #'ignore))
+                ((symbol-function 'sprite--running-p-async)
+                 (lambda (_ cb &optional _t) (funcall cb nil)))
+                ((symbol-function 'sprite-list-refresh) #'ignore)
+                ((symbol-function 'sprite-list--update-row-struct) #'ignore))
         (sprite-list-check)
         (should (eq 'dead (sprite-running-status s)))))))
 
@@ -761,24 +773,26 @@ and `sprite-communication-fallback' is non-nil."
 
 (ert-deftest sprite/running-p-ping-does-not-mark-sprite-busy ()
   "A successful liveness ping leaves `last-contact' untouched."
-  (sprite-test/with-registry
-    (let ((s (sprite--make :name "work.0.worker-0" :idx 0 :parent "work")))
-      (sprite--registry-put s)
-      (cl-letf (((symbol-function 'sprite--call-and-read) (lambda (&rest _) t)))
-        (should (sprite--running-p "work.0.worker-0"))
-        (should (null (sprite-last-contact s)))
-        (should (sprite--usable-p s))))))
+  (sprite-test/with-temp-state-dir
+    (sprite-test/with-registry
+      (let ((s (sprite--make :name "work.0.worker-0" :idx 0 :parent "work")))
+        (sprite--registry-put s)
+        (cl-letf (((symbol-function 'sprite--call-and-read) (lambda (&rest _) t)))
+          (should (sprite--running-p "work.0.worker-0"))
+          (should (null (sprite-last-contact s)))
+          (should (sprite--usable-p s)))))))
 
 (ert-deftest sprite/usable-p-ignores-contact-from-its-own-liveness-ping ()
   "A liveness ping stamps `last-contact'; it must not make the sprite unusable."
-  (let ((s (sprite--make :name "work.0.worker-0" :idx 0 :parent "work"))
-        (sprite-active-threshold 30))
-    (cl-letf (((symbol-function 'sprite--running-p)
-               (lambda (_)
-                 (setf (sprite-last-contact s) (current-time))
-                 t)))
-      (should (sprite--usable-p s))
-      (should-not (sprite--usable-p s)))))
+  (sprite-test/with-temp-state-dir
+    (let ((s (sprite--make :name "work.0.worker-0" :idx 0 :parent "work"))
+          (sprite-active-threshold 30))
+      (cl-letf (((symbol-function 'sprite--running-p)
+                 (lambda (_)
+                   (setf (sprite-last-contact s) (current-time))
+                   t)))
+        (should (sprite--usable-p s))
+        (should-not (sprite--usable-p s))))))
 
 (ert-deftest sprite/get-or-create-errors-at-max ()
   (sprite-test/with-registry
@@ -814,7 +828,7 @@ and `sprite-communication-fallback' is non-nil."
       (sprite--registry-put (sprite--make :name "work.0.pkg" :idx 0
                                           :parent "work" :unique-name "pkg"))
       (cl-letf (((symbol-function 'sprite-instance-name) (lambda () "work"))
-                ((symbol-function 'sprite--next-idx) (lambda (_) 1))
+                ((symbol-function 'sprite--next-idx) (lambda (&rest _) 1))
                 ((symbol-function 'sprite--running-p) (lambda (_) t))
                 ((symbol-function 'sprite--decommissioned-p)
                  (lambda (full) (equal full "work.1.worker-1")))
@@ -827,7 +841,7 @@ and `sprite-communication-fallback' is non-nil."
                      s))))
         (let ((fleet (sprite-get-or-create-fleet 2)))
           (should (= 2 (length fleet)))
-          (should (equal created-names '("worker-2"))))))))
+          (should (equal created-names '("worker"))))))))
 
 (ert-deftest sprite/resolve-list-includes-children-for-controller ()
   (sprite-test/with-registry
@@ -1333,9 +1347,9 @@ and `sprite-communication-fallback' is non-nil."
                      s))))
         (let ((res (sprite-start-sprites 2)))
           (should (= (length res) 2))
-          (should (equal (nreverse created-names) '("worker-2" "worker-2")))
+          (should (equal (nreverse created-names) '("worker" "worker")))
           (should (equal (mapcar #'sprite-name res)
-                         '("work.1.worker-2" "work.2.worker-2"))))))))
+                         '("work.1.worker" "work.2.worker"))))))))
 
 (ert-deftest sprite/start-sprites-caps-at-max-count-and-validates ()
   "Validate count and enforce `sprite-max-count' capacity."
@@ -1363,7 +1377,7 @@ and `sprite-communication-fallback' is non-nil."
         ;; Requesting 3 with capacity 1 starts 1
         (let ((res (sprite-start-sprites 3)))
           (should (= (length res) 1))
-          (should (equal created-names '("worker-1"))))
+          (should (equal created-names '("worker"))))
         ;; Now at max-count (2): signals user-error
         (should-error (sprite-start-sprites 1) :type 'user-error)))))
 
@@ -1496,8 +1510,12 @@ and `sprite-communication-fallback' is non-nil."
               (sprite--ensure-state-dir full)
               (sprite--write-decommissioned-file full)
               (cl-letf (((symbol-function 'sprite-instance-name) (lambda () "work"))
-                        ((symbol-function 'sprite-list--query-buffer-count) (lambda (_) nil))
+                        ((symbol-function 'sprite-list--hydrate-async) #'ignore)
                         ((symbol-function 'sprite--running-p) (lambda (_) nil))
+                        ((symbol-function 'sprite--running-p-async)
+                         (lambda (_ cb &optional _t) (funcall cb nil)))
+                        ((symbol-function 'sprite--eval-emacsclient-async)
+                         (lambda (_ _ _ cb) (funcall cb 0 "")))
                         ((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
                 (with-current-buffer buf
                   (sprite-list-mode)
@@ -1652,8 +1670,8 @@ and `sprite-communication-fallback' is non-nil."
 (ert-deftest sprite/list-terminal-frame-commands-and-bindings ()
   "Keymaps and list commands support opening terminal frames."
   (should (eq #'sprite-open-terminal-frame (keymap-lookup sprite-mode-command-map "t")))
-  (should (eq #'sprite-list-open-terminal-frame (keymap-lookup sprite-list-mode-map "t")))
-  (should (eq #'sprite-list-open-terminal-frame-choose (keymap-lookup sprite-list-mode-map "T")))
+  (should (eq #'sprite-list-open-terminal-frame (keymap-lookup sprite-list-mode-map "T")))
+  (should (eq #'sprite-list-open-terminal-frame-choose (keymap-lookup sprite-list-mode-map "F")))
   (let ((s (sprite--make :name "work.0.term" :idx 0 :parent "work"))
         (calls nil)
         (sprite-terminal-default-config "ghostty"))
@@ -1742,8 +1760,8 @@ and `sprite-communication-fallback' is non-nil."
          (instances (list self managed other ext-daemon ext-dead ext-proc))
          (buf (get-buffer-create "*sprite-list-filter-test*")))
     (unwind-protect
-        (cl-letf (((symbol-function 'sprite-discover-all-instances) (lambda (&optional _) instances))
-                  ((symbol-function 'sprite-list--query-buffer-count) (lambda (_) 3))
+        (cl-letf (((symbol-function 'sprite-discover-all-instances-fast) (lambda (&optional _) instances))
+                  ((symbol-function 'sprite-list--hydrate-async) #'ignore)
                   ((symbol-function 'sprite--decommissioned-p) (lambda (_) nil)))
           (with-current-buffer buf
             (sprite-list-mode)
@@ -1827,10 +1845,14 @@ and `sprite-communication-fallback' is non-nil."
                 (sprite--registry-put s)
                 (sprite--ensure-state-dir (sprite-name s)))
               (cl-letf (((symbol-function 'sprite-instance-name) (lambda () "work"))
-                        ((symbol-function 'sprite-list--query-buffer-count) (lambda (_) nil))
+                        ((symbol-function 'sprite-list--hydrate-async) #'ignore)
                         ((symbol-function 'sprite--running-p) (lambda (_) nil))
+                        ((symbol-function 'sprite--running-p-async)
+                         (lambda (_ cb &optional _t) (funcall cb nil)))
+                        ((symbol-function 'sprite--eval-emacsclient-async)
+                         (lambda (_ _ _ cb) (funcall cb 0 "")))
                         ((symbol-function 'sprite--list-emacs-processes) (lambda () nil))
-                        ((symbol-function 'sprite--discover-server-endpoints) (lambda () nil))
+                        ((symbol-function 'sprite--discover-endpoints-fast) (lambda () nil))
                         ((symbol-function 'sprite--discover-other-state-dirs) (lambda () nil))
                         ((symbol-function 'sprite-stop) #'ignore)
                         ((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
@@ -1871,11 +1893,16 @@ and `sprite-communication-fallback' is non-nil."
                 (sprite--registry-put s)
                 (sprite--ensure-state-dir (sprite-name s)))
               (cl-letf (((symbol-function 'sprite-instance-name) (lambda () "work"))
-                        ((symbol-function 'sprite-list--query-buffer-count) (lambda (_) nil))
+                        ((symbol-function 'sprite-list--hydrate-async) #'ignore)
                         ((symbol-function 'sprite--running-p)
                          (lambda (full) (equal full "work.0.live")))
+                        ((symbol-function 'sprite--running-p-async)
+                         (lambda (full cb &optional _t)
+                           (funcall cb (equal full "work.0.live"))))
+                        ((symbol-function 'sprite--eval-emacsclient-async)
+                         (lambda (_ _ _ cb) (funcall cb 0 "")))
                         ((symbol-function 'sprite--list-emacs-processes) (lambda () nil))
-                        ((symbol-function 'sprite--discover-server-endpoints) (lambda () nil))
+                        ((symbol-function 'sprite--discover-endpoints-fast) (lambda () nil))
                         ((symbol-function 'sprite--discover-other-state-dirs) (lambda () nil))
                         ((symbol-function 'sprite-stop) #'ignore)
                         ((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
@@ -1904,6 +1931,233 @@ and `sprite-communication-fallback' is non-nil."
                   (should (sprite--decommissioned-p "work.3.ded")))))
           (when (buffer-live-p buf)
             (kill-buffer buf)))))))
+
+(ert-deftest sprite/characterize-fan-out-async ()
+  "Characterize empty, ordered out-of-order, and duplicate fan-out callbacks."
+  (let (empty-res)
+    (sprite--fan-out-async nil (lambda (_item cb) (funcall cb 'bad))
+                           (lambda (res) (setq empty-res (cons t res))))
+    (should (equal empty-res '(t))))
+  (let (pending done-calls)
+    (sprite--fan-out-async
+     '(a b c)
+     (lambda (item cb) (push (cons item cb) pending))
+     (lambda (res) (push res done-calls)))
+    (should-not done-calls)
+    (let ((cb-a (cdr (assq 'a pending)))
+          (cb-b (cdr (assq 'b pending)))
+          (cb-c (cdr (assq 'c pending))))
+      (funcall cb-c 'third)
+      (funcall cb-c 'dup-third)
+      (funcall cb-a 'first)
+      (funcall cb-a 'dup-first)
+      (should-not done-calls)
+      (funcall cb-b 'second)
+      (funcall cb-b 'dup-second))
+    (should (equal done-calls '((first second third))))))
+
+(ert-deftest sprite/characterize-running-p-async ()
+  "Characterize PID fast path and timeout in `sprite--running-p-async'."
+  (sprite-test/with-temp-state-dir
+    (sprite-test/with-registry
+      (let* ((full "work.0.fast")
+             (log-buf (get-buffer-create (sprite--log-buffer-name full)))
+             (proc (make-process :name "sprite-fast-test"
+                                 :buffer log-buf
+                                 :command '("sleep" "5")
+                                 :noquery t))
+             (spawned nil)
+             (got nil))
+        (unwind-protect
+            (progn
+              (sprite--registry-put (sprite--make :name full :idx 0 :parent "work"
+                                                  :pid (process-id proc)))
+              (cl-letf (((symbol-function 'make-process)
+                         (lambda (&rest _) (setq spawned t) (error "unexpected spawn"))))
+                (sprite--running-p-async full (lambda (v) (setq got (cons t v))) 1))
+              (should-not spawned)
+              (should (equal got '(t . t))))
+          (when (process-live-p proc) (delete-process proc))
+          (when (buffer-live-p log-buf) (kill-buffer log-buf))))))
+  (let ((calls nil)
+        (deadline (+ (float-time) 2))
+        (orig (symbol-function 'make-process)))
+    (cl-letf (((symbol-function 'sprite--emacsclient-address-args)
+               (lambda (_name) nil))
+              ((symbol-function 'make-process)
+               (lambda (&rest plist)
+                 (apply orig (plist-put (copy-sequence plist)
+                                        :command '("sleep" "5"))))))
+      (sprite--running-p-async "work.9.hang" (lambda (v) (push v calls)) 0.05)
+      (should-not calls)
+      (while (and (null calls) (< (float-time) deadline))
+        (accept-process-output nil 0.01))
+      (accept-process-output nil 0.05)
+      (should (equal calls '(nil))))))
+
+(ert-deftest sprite/characterize-cleanup-stale-async-server-file-errors ()
+  "Characterize per-file server-file deletion errors in async stale cleanup."
+  (sprite-test/with-temp-state-dir
+    (sprite-test/with-registry
+      (let* ((server-auth-dir (file-name-as-directory (make-temp-file "sprite-srv-err-" t)))
+             (sprite-instance-id "work.6.wt-self")
+             (stale-file (expand-file-name "work.1.stale" server-auth-dir))
+             (prot-file (expand-file-name "work" server-auth-dir))
+             (orig-delete (symbol-function 'delete-file))
+             (result nil)
+             (deadline (+ (float-time) 2)))
+        (unwind-protect
+            (progn
+              (write-region "127.0.0.1:1 1\nk" nil stale-file)
+              (write-region "127.0.0.1:1 1\nk" nil prot-file)
+              (cl-letf (((symbol-function 'sprite--running-p-async)
+                         (lambda (_name cb &optional _timeout) (funcall cb nil)))
+                        ((symbol-function 'sprite--server-file-refused-p-async)
+                         (lambda (f cb &optional _timeout)
+                           (funcall cb (equal f stale-file))))
+                        ((symbol-function 'delete-file)
+                         (lambda (f &optional trash)
+                           (if (equal f stale-file)
+                               (signal 'file-error '("Permission denied"))
+                             (funcall orig-delete f trash)))))
+                (sprite-cleanup-stale-async nil (lambda (res) (setq result res)))
+                (while (and (null result) (< (float-time) deadline))
+                  (accept-process-output nil 0.01))
+                (should result)
+                (should (equal (plist-get result :stale-server-files) (list stale-file)))
+                (should (= 1 (length (plist-get result :server-file-errors))))
+                (should (equal (plist-get (car (plist-get result :server-file-errors)) :file)
+                               stale-file))
+                (should (file-exists-p prot-file))))
+          (delete-directory server-auth-dir t))))))
+
+(ert-deftest sprite/fan-out-async-edge-cases ()
+  "Test empty, ordered, duplicate, sync-error, and done-error fan-out."
+  (let (empty-res)
+    (sprite-fan-out-async nil (lambda (_item cb) (funcall cb 'bad))
+                          (lambda (res) (setq empty-res (cons t res))))
+    (should (equal empty-res '(t))))
+  (let (done-calls)
+    (sprite-fan-out-async
+     '(a b c)
+     (lambda (item cb)
+       (if (eq item 'b)
+           (error "sync boom")
+         (funcall cb item)))
+     (lambda (res) (push res done-calls))
+     :on-error (lambda (item err) (list :err item (error-message-string err))))
+    (should (equal done-calls '((a (:err b "sync boom") c)))))
+  (let (done-calls)
+    (should-error
+     (sprite-fan-out-async
+      '(x)
+      (lambda (item cb) (funcall cb item))
+      (lambda (res)
+        (push res done-calls)
+        (error "done boom"))))
+    (should (equal done-calls '((x)))))
+  ;; Verify duplicate item callback does not finish early.
+  (let (pending done-calls)
+    (sprite-fan-out-async
+     '(1 2)
+     (lambda (item cb) (push (cons item cb) pending))
+     (lambda (res) (push res done-calls)))
+    (funcall (cdr (assq 1 pending)) 'one)
+    (funcall (cdr (assq 1 pending)) 'one-dup)
+    (should-not done-calls)
+    (funcall (cdr (assq 2 pending)) 'two)
+    (should (equal done-calls '((one two))))))
+
+(ert-deftest sprite/running-p-async-custom-probe ()
+  "`sprite-running-p-async' delegates to custom probe and fires once."
+  (sprite-test/with-temp-state-dir
+    (sprite-test/with-registry
+      (let ((calls nil))
+        (sprite-running-p-async
+         "work.0.custom"
+         (lambda (alive) (push alive calls))
+         3
+         (lambda (name timeout cb)
+           (should (equal name "work.0.custom"))
+           (should (= timeout 3))
+           (funcall cb 'yes)
+           (funcall cb nil)))
+        (should (equal calls '(t))))
+      (let ((calls nil))
+        (sprite-running-p-async
+         "work.0.err"
+         (lambda (alive) (push alive calls))
+         2
+         (lambda (_name _timeout _cb) (error "probe boom")))
+        (should (equal calls '(nil)))))))
+
+(ert-deftest sprite/create-stop-restart-async-lifecycle ()
+  "Test `sprite-create-async', `sprite-stop-async', and `sprite-restart-spawn'."
+  (sprite-test/with-temp-state-dir
+    (sprite-test/with-registry
+      (let ((sprite-instance-id "work")
+            (ready-cb nil)
+            (created nil)
+            (stopped nil)
+            (kill-args nil)
+            (spawned 0))
+        (cl-letf (((symbol-function 'sprite--spawn)
+                   (lambda (full)
+                     (cl-incf spawned)
+                     (let ((s (sprite--make :name full :idx 0 :parent "work"
+                                            :unique-name "demo" :pid 42)))
+                       (sprite--registry-put s)
+                       s))))
+          ;; Cancel before readiness clears reservation and suppresses callback.
+          (let ((cancel (sprite-create-async
+                         "demo"
+                         (lambda (res) (push res created))
+                         :timeout 5
+                         :wait-ready (lambda (_full _t cb)
+                                       (setq ready-cb cb)
+                                       #'ignore))))
+            (should (sprite--starting-p "work.0.demo"))
+            (funcall cancel)
+            (should-not (sprite--starting-p "work.0.demo"))
+            (funcall ready-cb t)
+            (should-not created))
+          ;; Normal creation succeeds and sets tags (disk tombstone from
+          ;; canceled work.0.demo pushes fresh allocation to work.1.demo).
+          (sprite-create-async
+           "demo"
+           (lambda (res) (push res created))
+           :timeout 5 :tags '(pool)
+           :wait-ready (lambda (_full _t cb) (funcall cb t) #'ignore))
+          (should (= 1 (length created)))
+          (should (eq :ok (car (car created))))
+          (should (equal (sprite-name (cadr (car created))) "work.1.demo"))
+          (should (equal (sprite-tags (cadr (car created))) '(pool)))
+          (should-not (sprite--starting-p "work.1.demo"))
+          ;; Stop marks suspended and delegates kill transport.
+          (sprite-stop-async
+           "work.1.demo"
+           (lambda (ok) (setq stopped ok))
+           :send-kill (lambda (full form _timeout cb)
+                        (setq kill-args (list full form))
+                        (funcall cb t)
+                        (funcall cb nil)))
+          (should (eq t stopped))
+          (should (equal kill-args '("work.1.demo" (kill-emacs))))
+          (should (sprite-suspended (sprite--registry-get "work.1.demo")))
+          ;; Restart spawn succeeds and updates start time.
+          (let ((fresh (sprite-restart-spawn "work.1.demo")))
+            (should (sprite-p fresh))
+            (should (sprite-start-time fresh))
+            (should (= spawned 3))))
+        ;; Failed spawn clears reservation and reports error.
+        (let (fail-res)
+          (cl-letf (((symbol-function 'sprite--spawn)
+                     (lambda (_full) (error "spawn failed"))))
+            (sprite-create-async
+             "bad" (lambda (res) (setq fail-res res)) :timeout 5))
+          (should (eq :error (car fail-res)))
+          (should (string-match-p "spawn failed" (cadr fail-res)))
+          (should-not (sprite--starting-p "work.0.bad")))))))
 
 (provide 'test-sprite)
 ;;; test-sprite.el ends here

@@ -25,6 +25,20 @@
 ;; Emacs instances and subordinate "sprite" daemons.  It is designed to be
 ;; loaded early during Emacs startup (e.g. in early-init.el).
 ;;
+;; Sprite names use the three-segment grammar `<parent>.<idx>.<unique-name>',
+;; where `parent' is the owning controller daemon ID, `idx' is a non-negative
+;; generation integer scoped to `(parent, unique-name)', and `unique-name'
+;; identifies the role or worker name.
+;;
+;; Sprites carry one of three lifecycle classes:
+;;   `ephemeral' — disposable workers isolated in an owned directory root
+;;                 that suppress heavy consumer persistence and auto-wipe
+;;                 on stop, exit, or stale sweep.
+;;   `pool'      — recreatable worker pool instances isolated in an owned
+;;                 directory root.
+;;   `bespoke'   — persistent named/dedicated/interactive/agentic instances
+;;                 protected from automatic pool acquisition and cleanup.
+;;
 ;; For daemon management, evaluation, and lifecycle commands, see
 ;; `sprite-daemon' (autoloaded as needed).
 ;;
@@ -50,11 +64,14 @@
 (defconst sprite--conf-state-directory "state"
   "Name of the state subdirectory under `user-emacs-directory'.")
 
+(defconst sprite--conf-sprites-directory "sprites"
+  "Name of the top-level sprites subdirectory under `user-emacs-directory'.")
+
 (defconst sprite--state-subdir "sprite"
   "Subdirectory name under the state path where sprite state lives.")
 
 (defconst sprite--instances-directory "instances"
-  "Subdirectory under `sprite-state-root' for directory-layout instances.")
+  "Subdirectory under `sprite-state-root' for legacy instance layouts.")
 
 (defconst sprite--workers-directory "workers"
   "Subdirectory under a controller root containing worker directories.")
@@ -74,14 +91,41 @@
 (defconst sprite--state-layout-env "SPRITE_STATE_LAYOUT"
   "Environment variable propagating `sprite-state-layout' to children.")
 
+(defconst sprite--lifecycle-env "SPRITE_LIFECYCLE"
+  "Environment variable propagating a spawned worker's lifecycle class.")
+
+(defconst sprite--valid-lifecycles '(ephemeral pool bespoke)
+  "Valid explicit sprite lifecycle classes.")
+
 (defcustom sprite-state-layout 'flat
-  "Storage layout for instance and worker state.
-When `flat' (the default), state files live directly under
-`sprite-state-root' with host and instance prefixes.
-When `directory', each instance owns a dedicated directory hierarchy
-under `state/instances/<host>/<controller[-user]>/'."
+  "Storage layout for untyped and bespoke instance state.
+When `flat' (the default), untyped and bespoke state files live directly
+under `sprite-state-root' with host and instance prefixes.
+When `directory', each instance owns a dedicated directory hierarchy.
+`ephemeral' and `pool' workers always use isolated owned directories
+according to `sprite-directory-style' regardless of this setting."
   :type '(choice (const :tag "Flat (host-instance prefixes)" flat)
                  (const :tag "Directory (per-instance directories)" directory))
+  :group 'sprite)
+
+(defcustom sprite-directory-style 'state-grouped
+  "Directory layout preset for isolated sprite worker roots.
+Combines host and parent controller in a single flatter segment:
+- `state-grouped' (default):
+  `state/<host>-<parent[-user]>-sprites[-pool|-ephemeral]/<full-name>/'
+- `sprites-flat':
+  `sprites/<host>-<parent[-user]>-[pool-|ephemeral-]<full-name>/'
+- `state-sprites-tree':
+  `state/sprites/[pool/|ephemeral/]<host>-<parent[-user]>/<full-name>/'
+- `instances' (legacy):
+  `state/instances/<host>/<parent[-user]>/workers/<full-name>/'
+- function `(FN HOST PARENT-SEG LIFECYCLE FULL-NAME)' returning a
+  directory path inside `sprite-state-root' or `sprite-sprites-root'."
+  :type '(choice (const :tag "State grouped" state-grouped)
+                 (const :tag "Sprites flat" sprites-flat)
+                 (const :tag "State sprites tree" state-sprites-tree)
+                 (const :tag "Legacy instances" instances)
+                 (function :tag "Custom resolver function"))
   :group 'sprite)
 
 (defvar sprite-instance-id nil
@@ -105,6 +149,9 @@ Set by `sprite-set-up-instance-name' at startup.")
 
 (defvar sprite--established-state-layout nil
   "Established state layout symbol for this process, or nil.")
+
+(defvar sprite--established-lifecycle nil
+  "Established lifecycle class symbol for this process, or nil.")
 
 (defun sprite-resolve-instance-id ()
   "Return the current Emacs instance ID.
@@ -203,8 +250,37 @@ chain must be re-evaluated."
             (setq probe (unless (equal parent probe) parent))))
         ok))))
 
+(defun sprite--normalize-lifecycle (value)
+  "Normalize lifecycle VALUE to `ephemeral', `pool', `bespoke', or nil.
+Signals `user-error' for unrecognized values."
+  (cond
+   ((null value) nil)
+   ((memq value sprite--valid-lifecycles) value)
+   ((stringp value)
+    (let ((trimmed (string-trim value)))
+      (if (string-empty-p trimmed)
+          nil
+        (let ((sym (intern trimmed)))
+          (if (memq sym sprite--valid-lifecycles)
+              sym
+            (user-error "Invalid sprite lifecycle: %S" value))))))
+   (t (user-error "Invalid sprite lifecycle: %S" value))))
+
+(defun sprite--effective-lifecycle ()
+  "Return the established or environment lifecycle class for this process."
+  (or sprite--established-lifecycle
+      (when-let* ((env (getenv sprite--lifecycle-env))
+                  ((not (string-empty-p env))))
+        (sprite--normalize-lifecycle env))))
+
+(defun sprite--lifecycle-isolated-p (lifecycle)
+  "Return non-nil when LIFECYCLE requires an isolated owned directory root."
+  (memq lifecycle '(ephemeral pool)))
+
 (defun sprite--validate-instance-directory (dir)
-  "Validate explicit instance directory DIR and return it with trailing slash."
+  "Validate explicit instance directory DIR and return it with trailing slash.
+Accepts paths canonically contained under `sprite-state-root' or
+`sprite-sprites-root'."
   (unless (and (stringp dir)
                (not (string-empty-p dir))
                (not (file-remote-p dir))
@@ -216,8 +292,9 @@ chain must be re-evaluated."
   (let ((clean (directory-file-name (expand-file-name dir))))
     (when (file-symlink-p clean)
       (user-error "Instance directory must not be a symlink: %s" dir))
-    (unless (sprite--canonical-containment-p clean (sprite-state-root))
-      (user-error "Instance directory escapes state root: %s" dir))
+    (unless (or (sprite--canonical-containment-p clean (sprite-state-root))
+                (sprite--canonical-containment-p clean (sprite-sprites-root)))
+      (user-error "Instance directory escapes state/sprites root: %s" dir))
     (file-name-as-directory clean)))
 
 (defun sprite--effective-state-layout ()
@@ -257,11 +334,232 @@ chain must be re-evaluated."
                        host
                        ctrl))))
 
-(defun sprite-instance-root (&optional full-name)
+(defun sprite--worker-root-for-style (style host parent-seg lifecycle full-name)
+  "Compute the owned worker root directory under STYLE.
+HOST and PARENT-SEG are validated path segments, LIFECYCLE is
+`ephemeral', `pool', `bespoke', or nil, and FULL-NAME is validated."
+  (let* ((norm (sprite--normalize-lifecycle lifecycle))
+         (dir
+         (pcase style
+           ('state-grouped
+            (let ((group (pcase norm
+                           ('ephemeral (format "%s-%s-sprites-ephemeral" host parent-seg))
+                           ('pool (format "%s-%s-sprites-pool" host parent-seg))
+                           (_ (format "%s-%s-sprites" host parent-seg)))))
+              (file-name-concat (sprite-state-root) group full-name)))
+           ('sprites-flat
+            (let ((leaf (pcase norm
+                          ('ephemeral (format "%s-%s-ephemeral-%s" host parent-seg full-name))
+                          ('pool (format "%s-%s-pool-%s" host parent-seg full-name))
+                          (_ (format "%s-%s-%s" host parent-seg full-name)))))
+              (file-name-concat (sprite-sprites-root) leaf)))
+           ('state-sprites-tree
+            (let ((hp (format "%s-%s" host parent-seg)))
+              (if (memq norm '(ephemeral pool))
+                  (file-name-concat (sprite-state-root)
+                                    sprite--conf-sprites-directory
+                                    (symbol-name norm)
+                                    hp
+                                    full-name)
+                (file-name-concat (sprite-state-root)
+                                  sprite--conf-sprites-directory
+                                  hp
+                                  full-name))))
+           ('instances
+            (file-name-concat (sprite-state-root)
+                              sprite--instances-directory
+                              host
+                              parent-seg
+                              sprite--workers-directory
+                              full-name))
+           ((pred functionp)
+            (funcall style host parent-seg norm full-name))
+           (_ (user-error "Invalid `sprite-directory-style': %S" style)))))
+    (sprite--validate-instance-directory dir)))
+
+(defun sprite--find-existing-worker-root (full-name)
+  "Search all supported directory styles for an existing root for FULL-NAME.
+Returns the validated directory path (with trailing slash), or nil."
+  (when-let* ((parts (sprite--parse-full-name full-name)))
+    (let ((host (sprite--validate-path-segment
+                 (car (sprite-conf-host-and-instance)) "host name"))
+          (parent-seg (sprite--instance-dir-segment (car parts)))
+          (styles '(state-grouped sprites-flat state-sprites-tree instances))
+          (lifecycles '(ephemeral pool nil))
+          found)
+      (cl-block search
+        (when (functionp sprite-directory-style)
+          (dolist (lc lifecycles)
+            (let ((cand (ignore-errors
+                          (sprite--worker-root-for-style
+                           sprite-directory-style host parent-seg lc full-name))))
+              (when (and cand (file-directory-p cand)
+                         (not (file-symlink-p (directory-file-name cand))))
+                (setq found cand)
+                (cl-return-from search found)))))
+        (dolist (style styles)
+          (dolist (lc lifecycles)
+            (let ((cand (sprite--worker-root-for-style
+                         style host parent-seg lc full-name)))
+              (when (and (file-directory-p cand)
+                         (not (file-symlink-p (directory-file-name cand))))
+                (setq found cand)
+                (cl-return-from search found))))))
+      found)))
+
+(defun sprite--lifecycle-from-root-path (root)
+  "Infer lifecycle class symbol from worker ROOT path name, or nil."
+  (when (stringp root)
+    (let* ((clean (directory-file-name (expand-file-name root)))
+           (base (file-name-nondirectory clean))
+           (parent (file-name-nondirectory
+                    (directory-file-name (file-name-directory clean))))
+           (grandparent (file-name-nondirectory
+                         (directory-file-name
+                          (file-name-directory
+                           (directory-file-name (file-name-directory clean)))))))
+      (cond
+       ((or (string-suffix-p "-sprites-ephemeral" parent)
+            (string-match-p "-ephemeral-" base)
+            (equal grandparent "ephemeral"))
+        'ephemeral)
+       ((or (string-suffix-p "-sprites-pool" parent)
+            (string-match-p "-pool-" base)
+            (equal grandparent "pool"))
+        'pool)
+       (t nil)))))
+
+(defun sprite--parse-sprites-flat-name (base host-prefix)
+  "Parse `sprites-flat' dir BASE under HOST-PREFIX into (FULL LIFECYCLE).
+Handles hyphenated host, parent, and unique-name segments."
+  (when (string-prefix-p host-prefix base)
+    (let ((rest (substring base (length host-prefix))))
+      (cond
+       ((string-match "-ephemeral-\\([^.]+\\.[0-9]+\\.[^.]+\\)\\'" rest)
+        (list (match-string 1 rest) 'ephemeral))
+       ((string-match "-pool-\\([^.]+\\.[0-9]+\\.[^.]+\\)\\'" rest)
+        (list (match-string 1 rest) 'pool))
+       (t
+        (let ((pos 0) found)
+          (while (and (not found) (string-match "-" rest pos))
+            (let ((cand (substring rest (match-end 0)))
+                  (parent-part (substring rest 0 (match-beginning 0))))
+              (when (and (sprite--full-name-p cand)
+                         (let ((p (car (sprite--parse-full-name cand))))
+                           (or (equal parent-part p)
+                               (string-prefix-p (concat p "-") parent-part))))
+                (setq found (list cand nil))))
+            (setq pos (match-end 0)))
+          found))))))
+
+(defun sprite--discover-worker-roots (&optional host parent-filter)
+  "Scan all supported directory styles for worker roots.
+When HOST is non-nil, restrict to HOST (defaults to current host).
+When PARENT-FILTER is non-nil, restrict to sprites with that parent.
+Returns plists with keys :name, :parent, :idx, :unique-name, :root-dir,
+:state-dir, :lifecycle, :style, and :decommissioned without following
+symlinks."
+  (let* ((target-host (or host (car (sprite-conf-host-and-instance))))
+         (host-prefix (concat target-host "-"))
+         (state-root (sprite-state-root))
+         (sprites-root (sprite-sprites-root))
+         (seen (make-hash-table :test #'equal))
+         result)
+    (cl-labels
+        ((record (full wroot style lc)
+           (when-let* ((parts (sprite--parse-full-name full))
+                       ((or (null parent-filter)
+                            (equal parent-filter (car parts))))
+                       (clean (directory-file-name (expand-file-name wroot)))
+                       ((not (file-symlink-p clean)))
+                       ((not (gethash clean seen))))
+             (puthash clean t seen)
+             (let* ((daemon-dir (file-name-concat clean sprite--instance-daemon-directory))
+                    (inferred-lc (or lc (sprite--lifecycle-from-root-path clean))))
+               (push (list :name full
+                           :parent (nth 0 parts)
+                           :idx (nth 1 parts)
+                           :unique-name (nth 2 parts)
+                           :root-dir (file-name-as-directory clean)
+                           :state-dir daemon-dir
+                           :lifecycle inferred-lc
+                           :style style
+                           :decommissioned
+                           (file-exists-p
+                            (file-name-concat daemon-dir "DECOMMISSIONED")))
+                     result)))))
+      ;; 1. state-grouped: state/<host>-<parent[-user]>-sprites[-pool|-ephemeral]/<full>/
+      (when (and (file-directory-p state-root)
+                 (not (file-symlink-p (directory-file-name state-root))))
+        (dolist (dir (directory-files state-root t directory-files-no-dot-files-regexp))
+          (let ((base (file-name-nondirectory dir)))
+            (when (and (file-directory-p dir)
+                       (not (file-symlink-p (directory-file-name dir)))
+                       (string-prefix-p host-prefix base)
+                       (string-match-p "-sprites\\(?:-pool\\|-ephemeral\\)?\\'" base))
+              (let ((lc (cond ((string-suffix-p "-sprites-ephemeral" base) 'ephemeral)
+                              ((string-suffix-p "-sprites-pool" base) 'pool)
+                              (t nil))))
+                (dolist (child (directory-files dir t directory-files-no-dot-files-regexp))
+                  (when (and (file-directory-p child)
+                             (not (file-symlink-p (directory-file-name child))))
+                    (record (file-name-nondirectory child) child 'state-grouped lc))))))))
+      ;; 2. state-sprites-tree: state/sprites/[pool/|ephemeral/]<host>-<parent[-user]>/<full>/
+      (let ((tree-root (file-name-concat state-root sprite--conf-sprites-directory)))
+        (when (and (file-directory-p tree-root)
+                   (not (file-symlink-p (directory-file-name tree-root))))
+          (dolist (entry (directory-files tree-root t directory-files-no-dot-files-regexp))
+            (let ((ebase (file-name-nondirectory entry)))
+              (when (and (file-directory-p entry)
+                         (not (file-symlink-p (directory-file-name entry))))
+                (cond
+                 ((member ebase '("pool" "ephemeral"))
+                  (let ((lc (intern ebase)))
+                    (dolist (hp (directory-files entry t directory-files-no-dot-files-regexp))
+                      (when (and (file-directory-p hp)
+                                 (not (file-symlink-p (directory-file-name hp)))
+                                 (string-prefix-p host-prefix (file-name-nondirectory hp)))
+                        (dolist (child (directory-files hp t directory-files-no-dot-files-regexp))
+                          (when (and (file-directory-p child)
+                                     (not (file-symlink-p (directory-file-name child))))
+                            (record (file-name-nondirectory child) child 'state-sprites-tree lc)))))))
+                 ((string-prefix-p host-prefix ebase)
+                  (dolist (child (directory-files entry t directory-files-no-dot-files-regexp))
+                    (when (and (file-directory-p child)
+                               (not (file-symlink-p (directory-file-name child))))
+                      (record (file-name-nondirectory child) child 'state-sprites-tree nil))))))))))
+      ;; 3. sprites-flat: sprites/<host>-<parent[-user]>-[pool-|ephemeral-]<full>/
+      (when (and (file-directory-p sprites-root)
+                 (not (file-symlink-p (directory-file-name sprites-root))))
+        (dolist (entry (directory-files sprites-root t directory-files-no-dot-files-regexp))
+          (when (and (file-directory-p entry)
+                     (not (file-symlink-p (directory-file-name entry))))
+            (when-let* ((parsed (sprite--parse-sprites-flat-name
+                                 (file-name-nondirectory entry) host-prefix)))
+              (record (nth 0 parsed) entry 'sprites-flat (nth 1 parsed))))))
+      ;; 4. instances: state/instances/<host>/<parent[-user]>/workers/<full>/
+      (let ((inst-host (file-name-concat state-root sprite--instances-directory target-host)))
+        (when (and (file-directory-p inst-host)
+                   (not (file-symlink-p (directory-file-name inst-host))))
+          (dolist (ctrl (directory-files inst-host t directory-files-no-dot-files-regexp))
+            (let ((workers (file-name-concat ctrl sprite--workers-directory)))
+              (when (and (file-directory-p workers)
+                         (not (file-symlink-p (directory-file-name workers))))
+                (dolist (child (directory-files workers t directory-files-no-dot-files-regexp))
+                  (when (and (file-directory-p child)
+                             (not (file-symlink-p (directory-file-name child))))
+                    (record (file-name-nondirectory child) child 'instances nil)))))))))
+    (nreverse result)))
+
+(defun sprite-instance-root (&optional full-name lifecycle)
   "Return the owned root directory for FULL-NAME, or the current instance.
 When FULL-NAME is nil, honors an established root or environment
-`SPRITE_INSTANCE_DIRECTORY' before resolving from host and instance ID."
-  (let ((own-id (cadr (sprite-conf-host-and-instance))))
+`SPRITE_INSTANCE_DIRECTORY' before resolving from host and instance ID.
+Optional LIFECYCLE (`ephemeral', `pool', or `bespoke') selects the
+lifecycle bucket under `sprite-directory-style'."
+  (let ((own-id (cadr (sprite-conf-host-and-instance)))
+        (host (sprite--validate-path-segment
+               (car (sprite-conf-host-and-instance)) "host name")))
     (cond
      ((null full-name)
       (or sprite--established-instance-root
@@ -269,38 +567,45 @@ When FULL-NAME is nil, honors an established root or environment
                       ((not (string-empty-p env-root))))
             (sprite--validate-instance-directory env-root))
           (if-let* ((parts (sprite--parse-full-name own-id)))
-              (file-name-as-directory
-               (file-name-concat (sprite--controller-root (car parts))
-                                 sprite--workers-directory
-                                 (sprite--validate-path-segment own-id "sprite name")))
+              (sprite--worker-root-for-style
+               sprite-directory-style
+               host
+               (sprite--instance-dir-segment (car parts))
+               (or lifecycle (sprite--effective-lifecycle))
+               (sprite--validate-path-segment own-id "sprite name"))
             (sprite--controller-root own-id))))
      ((and sprite--established-instance-root (equal full-name own-id))
       sprite--established-instance-root)
      (t
       (sprite--validate-path-segment full-name "instance name")
       (if-let* ((parts (sprite--parse-full-name full-name)))
-          (file-name-as-directory
-           (file-name-concat (sprite--controller-root (car parts))
-                             sprite--workers-directory
-                             full-name))
+          (sprite--worker-root-for-style
+           sprite-directory-style
+           host
+           (sprite--instance-dir-segment (car parts))
+           lifecycle
+           full-name)
         (sprite--controller-root full-name))))))
 
-(defun sprite-instance-state-directory (&optional full-name)
-  "Return the `state/' directory for FULL-NAME or the current instance."
+(defun sprite-instance-state-directory (&optional full-name lifecycle)
+  "Return the `state/' directory for FULL-NAME or the current instance.
+Optional LIFECYCLE selects the directory bucket for isolated workers."
   (file-name-as-directory
-   (file-name-concat (sprite-instance-root full-name)
+   (file-name-concat (sprite-instance-root full-name lifecycle)
                      sprite--instance-state-directory)))
 
-(defun sprite-instance-daemon-directory (&optional full-name)
-  "Return the `daemon/' directory for FULL-NAME or the current instance."
+(defun sprite-instance-daemon-directory (&optional full-name lifecycle)
+  "Return the `daemon/' directory for FULL-NAME or the current instance.
+Optional LIFECYCLE selects the directory bucket for isolated workers."
   (file-name-as-directory
-   (file-name-concat (sprite-instance-root full-name)
+   (file-name-concat (sprite-instance-root full-name lifecycle)
                      sprite--instance-daemon-directory)))
 
-(defun sprite-instance-config-directory (&optional full-name)
-  "Return the `config/' directory for FULL-NAME or the current instance."
+(defun sprite-instance-config-directory (&optional full-name lifecycle)
+  "Return the `config/' directory for FULL-NAME or the current instance.
+Optional LIFECYCLE selects the directory bucket for isolated workers."
   (file-name-as-directory
-   (file-name-concat (sprite-instance-root full-name)
+   (file-name-concat (sprite-instance-root full-name lifecycle)
                      sprite--instance-config-directory)))
 
 (defun sprite-instance-config-file (name &optional full-name)
@@ -333,6 +638,13 @@ Unlike `sprite-state-path' the result is not scoped to host or instance,
 so it suits shared files such as the package quickstart."
   (file-name-as-directory
    (expand-file-name sprite--conf-state-directory user-emacs-directory)))
+
+;;;###autoload
+(defun sprite-sprites-root ()
+  "Return the sprites directory under `user-emacs-directory', with trailing slash.
+Used by the `sprites-flat' preset of `sprite-directory-style'."
+  (file-name-as-directory
+   (expand-file-name sprite--conf-sprites-directory user-emacs-directory)))
 
 ;;;###autoload
 (defun sprite-state-path (name)
@@ -392,19 +704,30 @@ Always returns a non-nil string: abbreviated for sprite instances,
 the raw instance id for top-level instances."
   (sprite--mode-line-id (sprite-instance-name)))
 
-(cl-defun sprite-state-directory (&key full-name)
-  "Return state directory for sprite FULL-NAME, or sprite root if nil."
+(cl-defun sprite-state-directory (&key full-name lifecycle)
+  "Return state directory for sprite FULL-NAME, or sprite root if nil.
+Optional LIFECYCLE (`ephemeral', `pool', or `bespoke') isolates workers
+into owned directory roots under `sprite-directory-style'."
   (when full-name
     (sprite--validate-path-segment full-name "sprite name"))
-  (if (eq (sprite--effective-state-layout) 'directory)
-      (if full-name
-          (directory-file-name (sprite-instance-daemon-directory full-name))
-        (file-name-as-directory
-         (file-name-concat (sprite-instance-root) sprite--workers-directory)))
-    (let ((base (file-name-as-directory (sprite-state-path sprite--state-subdir))))
-      (if full-name
-          (file-name-concat base full-name)
-        base))))
+  (let* ((lc (sprite--normalize-lifecycle lifecycle))
+         (isolated (or (eq (sprite--effective-state-layout) 'directory)
+                       (sprite--lifecycle-isolated-p lc))))
+    (cond
+     ((and full-name isolated)
+      (directory-file-name (sprite-instance-daemon-directory full-name lc)))
+     ((and full-name
+           (when-let* ((existing (sprite--find-existing-worker-root full-name)))
+             (directory-file-name
+              (file-name-concat existing sprite--instance-daemon-directory)))))
+     ((eq (sprite--effective-state-layout) 'directory)
+      (file-name-as-directory
+       (file-name-concat (sprite-instance-root) sprite--workers-directory)))
+     (t
+      (let ((base (file-name-as-directory (sprite-state-path sprite--state-subdir))))
+        (if full-name
+            (file-name-concat base full-name)
+          base))))))
 
 (cl-defun sprite-conf-state-path (name &key full-name)
   "Return path for NAME within FULL-NAME's state directory.

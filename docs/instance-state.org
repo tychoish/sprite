@@ -125,30 +125,53 @@ marker-only daemon directories and refused TCP server connections.
 the instance is stopped; it does not enumerate every package state file
 that the child wrote under its own instance prefix.
 
-* Worker storage, tagging, and pool availability
+* Worker storage, lifecycle classes, numbering, and pool availability
+
+Sprite names use the three-segment grammar =<parent>.<idx>.<unique-name>=,
+where =<parent>= is the owning controller daemon ID, =<idx>= is a
+non-negative generation index scoped to =(parent, unique-name)= (including
+un-wiped =DECOMMISSIONED= tombstones to prevent collisions), and
+=<unique-name>= identifies the worker or role.  Pool workers use clean
+=<parent>.<idx>.worker= identities.
+
+Every sprite carries one of three lifecycle classes (=SPRITE_LIFECYCLE=):
+- =ephemeral=: disposable workers isolated in an owned directory root
+  regardless of =sprite-state-layout=.  Inside an ephemeral child,
+  =desktop=, =savehist=, =recentf=, and =projectile= writes are suppressed;
+  owned state is auto-wiped on =sprite-stop=, process exit, pool
+  reconciliation, and =sprite-cleanup-stale=.
+- =pool=: recreatable worker pool instances isolated in an owned directory
+  root regardless of =sprite-state-layout=.
+- =bespoke=: persistent named/dedicated/interactive/agentic instances (or
+  =sprite-define= definitions), protected from automatic pool acquisition
+  and cleanup.
 
 =sprite-state-layout= defaults to ='flat= (host-instance prefixed files
-under =state/=).  Setting =sprite-state-layout= to ='directory= isolates
-controller and worker mutable state beneath:
-
-#+begin_src text
-state/instances/<host>/<controller[-user]>/
-  state/
-  workers/<worker-full-name>/
-    state/
-    daemon/
-    config/
-#+end_src
+under =state/= for untyped and bespoke instances).  =sprite-directory-style=
+configures flatter isolated worker directory layouts (all cross-scanned
+during discovery and audit so switching presets is lossless):
+- =state-grouped= (default):
+  =state/<host>-<parent[-user]>-sprites[-pool|-ephemeral]/<full-name>/=
+- =sprites-flat=:
+  =sprites/<host>-<parent[-user]>-[pool-|ephemeral-]<full-name>/=
+- =state-sprites-tree=:
+  =state/sprites/[pool/|ephemeral/]<host>-<parent[-user]>/<full-name>/=
+- =instances= (legacy):
+  =state/instances/<host>/<controller[-user]>/workers/<full-name>/=
 
 Parent and child resolve the exact same root via =sprite-instance-root=,
-propagated across spawns through =SPRITE_INSTANCE_DIRECTORY= and
-=SPRITE_STATE_LAYOUT= without changing =user-emacs-directory=.  Owned
-generated config files live exclusively in =config/= and can be loaded
-safely with =sprite-state-load-owned-config=.  =sprite-wipe-preview= and
-=sprite-wipe= (=:dry-run t= / =:report t=) review owned =state/=,
-=config/=, and =daemon/= artifacts (including manifest records), verify
-stopped/decommissioned status at execution time, refuse symlinks, and
+propagated across spawns through =SPRITE_INSTANCE_DIRECTORY=,
+=SPRITE_STATE_LAYOUT=, and =SPRITE_LIFECYCLE= without changing
+=user-emacs-directory=.  Owned generated config files live exclusively in
+=config/= and can be loaded safely with =sprite-state-load-owned-config=.
+=sprite-wipe-preview=, =sprite-wipe=, and =sprite-wipe-owned= (=:dry-run t=
+/ =:report t=) review owned directory or exact-suffix flat artifacts,
+verify stopped/unprotected status at execution time, refuse symlinks, and
 leave shared config and unknown artifacts untouched.
+
+Use =M-x sprite-hitl-clean-plan= (via optional =hitl-plan= integration in
+=sprite-hitl.el=) to audit and review existing flat and directory metadata
+before deletion.
 
 Sprites can carry role tags (=sprite-tag=, =sprite-untag=,
 =sprite-set-tags=, and =:tags= on =sprite-create= / =sprite-define=).

@@ -20,6 +20,16 @@
 
 (declare-function dired-goto-file "dired" (file))
 (declare-function dired-flag-file-deletion "dired" (arg &optional interactive))
+(declare-function sprite--registry-get "sprite-daemon" (name))
+(declare-function sprite--registry-all "sprite-daemon" ())
+(declare-function sprite-protected-names "sprite-daemon" ())
+(declare-function sprite-lifecycle "sprite-daemon" (sprite-or-name))
+(declare-function sprite--running-p "sprite-daemon" (full-name))
+(declare-function sprite--running-p-async "sprite-daemon" (full-name callback &optional timeout))
+(declare-function sprite--server-file-refused-p "sprite-daemon" (file))
+(declare-function sprite--server-file-refused-p-async "sprite-daemon" (file callback &optional timeout))
+(declare-function sprite--fan-out-async "sprite-daemon" (items fn done))
+(defvar server-auth-dir)
 
 ;;;###autoload
 (cl-defun sprite-state-load-site-conf
@@ -414,12 +424,13 @@ Return the first error after attempting every cleanup operation."
         (insert "\n")))))
 
 ;;;###autoload
-(cl-defun sprite-state-initialize-root (&key root layout)
-  "Establish the instance state layout and root once for this process.
+(cl-defun sprite-state-initialize-root (&key root layout lifecycle)
+  "Establish the instance state layout, root, and lifecycle once.
 Optional LAYOUT overrides `SPRITE_STATE_LAYOUT' and `sprite-state-layout'.
 Optional ROOT overrides `SPRITE_INSTANCE_DIRECTORY' under `directory'
-layout.  Repeated calls with the exact same layout and root are
-idempotent; attempts to switch layout or root signal a `user-error'."
+layout.  Optional LIFECYCLE overrides `SPRITE_LIFECYCLE'.  Repeated
+calls with identical values are idempotent; switching signals
+`user-error'."
   (let* ((env-root (let ((v (getenv sprite--instance-root-env)))
                      (and v (not (string-empty-p v)) v)))
          (env-layout (let ((v (getenv sprite--state-layout-env)))
@@ -429,8 +440,12 @@ idempotent; attempts to switch layout or root signal a `user-error'."
                          ((or 'nil "") nil)
                          (_ (user-error "Invalid %s: %S"
                                         sprite--state-layout-env v)))))
+         (chosen-lifecycle (or (sprite--normalize-lifecycle lifecycle)
+                               (sprite--effective-lifecycle)))
          (chosen-layout (or layout
-                            (when (or root env-root) 'directory)
+                            (when (or root env-root
+                                      (sprite--lifecycle-isolated-p chosen-lifecycle))
+                              'directory)
                             env-layout
                             sprite-state-layout)))
     (unless (memq chosen-layout '(flat directory))
@@ -440,7 +455,7 @@ idempotent; attempts to switch layout or root signal a `user-error'."
     (let ((resolved-root
            (if (eq chosen-layout 'directory)
                (sprite--validate-instance-directory
-                (or root env-root (sprite-instance-root)))
+                (or root env-root (sprite-instance-root nil chosen-lifecycle)))
              (sprite-state-root))))
       (when (or sprite--established-state-layout
                 sprite--established-instance-root
@@ -453,9 +468,12 @@ idempotent; attempts to switch layout or root signal a `user-error'."
             (user-error "Instance state root is already established; changing root requires restart"))))
       (setq sprite--established-state-layout chosen-layout
             sprite-state--established-state-root (sprite-state-root)
+            sprite--established-lifecycle chosen-lifecycle
             sprite--established-instance-root
             (when (eq chosen-layout 'directory) resolved-root))
-      (list :layout chosen-layout :root resolved-root))))
+      (if chosen-lifecycle
+          (list :layout chosen-layout :root resolved-root :lifecycle chosen-lifecycle)
+        (list :layout chosen-layout :root resolved-root)))))
 
 ;;;###autoload
 (defun sprite-state-load-owned-config (name)
@@ -508,25 +526,57 @@ Call before consumers initialize.  This does not load optional packages."
   (when sprite-state-auto-save-enabled
     (sprite-state-setup-auto-save)))
 
-(defun sprite-state--dir-desktop-lock-p (file state-dir host)
-  "Return non-nil if FILE is a directory-layout desktop lock for HOST."
-  (let* ((rel (file-relative-name file state-dir))
-         (parts (split-string rel "/")))
-    (and (equal (nth 0 parts) "instances")
-         (equal (nth 1 parts) host)
-         (or (and (= (length parts) 5)
-                  (equal (nth 3 parts) "state"))
-             (and (= (length parts) 7)
-                  (equal (nth 3 parts) "workers")
-                  (equal (nth 5 parts) "state"))))))
+(defun sprite-state--dir-desktop-lock-p (file state-dir host &optional sprites-dir)
+  "Return non-nil if FILE is a directory-layout desktop lock for HOST.
+Recognizes `instances', `state-grouped', `state-sprites-tree', and
+optional SPRITES-DIR (`sprites-flat') layouts."
+  (let* ((host-prefix (concat host "-"))
+         (in-state (and state-dir
+                        (string-prefix-p (file-name-as-directory (expand-file-name state-dir))
+                                         (expand-file-name file))))
+         (in-sprites (and sprites-dir
+                          (string-prefix-p (file-name-as-directory (expand-file-name sprites-dir))
+                                           (expand-file-name file)))))
+    (cond
+     (in-state
+      (let ((parts (split-string (file-relative-name file state-dir) "/")))
+        (or
+         ;; instances/<host>/<ctrl>/state/desktop-*.lock
+         (and (equal (nth 0 parts) "instances")
+              (equal (nth 1 parts) host)
+              (or (and (= (length parts) 5)
+                       (equal (nth 3 parts) "state"))
+                  (and (= (length parts) 7)
+                       (equal (nth 3 parts) "workers")
+                       (equal (nth 5 parts) "state"))))
+         ;; state-grouped: <host>-<parent>-sprites[-pool|-ephemeral]/<full>/state/lock
+         (and (= (length parts) 4)
+              (string-prefix-p host-prefix (nth 0 parts))
+              (string-match-p "-sprites\\(?:-pool\\|-ephemeral\\)?\\'" (nth 0 parts))
+              (equal (nth 2 parts) "state"))
+         ;; state-sprites-tree: sprites/[pool/|ephemeral/]<host>-<parent>/<full>/state/lock
+         (and (equal (nth 0 parts) "sprites")
+              (or (and (= (length parts) 6)
+                       (member (nth 1 parts) '("pool" "ephemeral"))
+                       (string-prefix-p host-prefix (nth 2 parts))
+                       (equal (nth 4 parts) "state"))
+                  (and (= (length parts) 5)
+                       (string-prefix-p host-prefix (nth 1 parts))
+                       (equal (nth 3 parts) "state")))))))
+     (in-sprites
+      (let ((parts (split-string (file-relative-name file sprites-dir) "/")))
+        ;; sprites-flat: <host>-<parent>-[pool-|ephemeral-]<full>/state/desktop-*.lock
+        (and (= (length parts) 3)
+             (string-prefix-p host-prefix (nth 0 parts))
+             (equal (nth 1 parts) "state")))))))
 
 ;;;###autoload
 (defun sprite-state-cleanup-candidates (&optional directory)
   "Return stale local Emacs lock files beneath DIRECTORY.
 DIRECTORY defaults to `user-emacs-directory'.  Inspect its immediate
-children and recursively inspect its state/ subdirectory.  Do not follow
-directory symlinks.  Only .# symlinks owned by the current user on this
-host, and instance-prefixed desktop-PID.lock files in state/ owned by
+children and recursively inspect its state/ and sprites/ subdirectories.
+Do not follow directory symlinks.  Only .# symlinks owned by the current
+user on this host, and instance-prefixed desktop-PID.lock files owned by
 this user and host, are candidates when their process is absent.
 Desktop locks must contain the same PID as their filename.  Preserve
 foreign, live, and unrecognized locks, and all saved session data.
@@ -536,6 +586,7 @@ Remote directories are rejected.  This function does not modify files."
   (let* ((directory (file-name-as-directory
                      (expand-file-name (or directory user-emacs-directory))))
          (state (expand-file-name "state" directory))
+         (sprites (expand-file-name "sprites" directory))
          (host (car (sprite-conf-host-and-instance)))
          (owner (concat "\\`" (regexp-quote (user-login-name)) "@"
                         (regexp-quote (system-name))
@@ -552,6 +603,9 @@ Remote directories are rejected.  This function does not modify files."
     (when (and (file-directory-p state) (not (file-symlink-p state)))
       (setq files (append files (directory-files-recursively
                                  state "\\`\\.#\\|desktop-[0-9]+\\.lock"))))
+    (when (and (file-directory-p sprites) (not (file-symlink-p sprites)))
+      (setq files (append files (directory-files-recursively
+                                 sprites "\\`\\.#\\|desktop-[0-9]+\\.lock"))))
     (dolist (file files)
       (let* ((base (file-name-nondirectory file))
              (target (file-symlink-p file))
@@ -562,7 +616,7 @@ Remote directories are rejected.  This function does not modify files."
                 (string-to-number (match-string 1 target)))
                ((and (not target)
                      (or (and (string-match flat-lock base) (match-string 1 base))
-                         (and (sprite-state--dir-desktop-lock-p file state host)
+                         (and (sprite-state--dir-desktop-lock-p file state host sprites)
                               (string-match dir-lock base)
                               (match-string 1 base))))
                 (let ((expected (match-string 1 base))
@@ -650,14 +704,362 @@ callers that configure `custom-file' independently or in early
       (concat "\\(?:" current "\\)\\|\\(?:" extra "\\)")
     (or current extra)))
 
+;;;; Flat suffix allowlist and metadata audit
+
+(defconst sprite-state--extra-flat-suffixes
+  '("locks" "backup" "auto-save-list" "agent-shell" "desktop.el" "sprite")
+  "Known non-mapping flat state suffixes owned by sprite instances.")
+
+(defun sprite-state--flat-suffix-allowlist ()
+  "Return exact top-level flat suffix names derived from mappings and extras."
+  (let ((names (copy-sequence sprite-state--extra-flat-suffixes)))
+    (dolist (mapping sprite-state-mappings)
+      (let* ((rel (cdr mapping))
+             (first (car (split-string rel "/" t))))
+        (when (and first (not (string-empty-p first)))
+          (push first names))))
+    (seq-uniq (sort names #'string-lessp))))
+
+(defun sprite-state--flat-suffix-match (suffix allowlist)
+  "Return non-nil when SUFFIX matches ALLOWLIST or `desktop-PID.lock'."
+  (let ((clean (if (sprite--include-user-p)
+                   (let ((user-suf (concat "-" user-login-name)))
+                     (if (string-suffix-p user-suf suffix)
+                         (substring suffix 0 (- (length suffix) (length user-suf)))
+                       suffix))
+                 suffix)))
+    (or (member clean allowlist)
+        (string-match-p "\\`desktop-[0-9]+\\.lock\\'" clean))))
+
+(defun sprite-state--flat-files-for-instance (full-name &optional state-dir host)
+  "Return `(:paths LIST :unknown LIST :symlinks LIST)' for FULL-NAME flat files.
+Matches only exact known suffixes from `sprite-state--flat-suffix-allowlist'
+plus `desktop-PID.lock'; unrecognized files sharing the exact
+`<host>-<full-name>-' prefix are reported in `:unknown' instead of `:paths'."
+  (let* ((sdir (file-name-as-directory
+                (expand-file-name (or state-dir (sprite-state-root)))))
+         (h (or host (car (sprite-conf-host-and-instance))))
+         (prefix (format "%s-%s-" h full-name))
+         (allowlist (sprite-state--flat-suffix-allowlist))
+         paths unknown symlinks)
+    (when (and (file-directory-p sdir)
+               (not (file-symlink-p (directory-file-name sdir))))
+      (dolist (entry (sort (directory-files sdir t directory-files-no-dot-files-regexp)
+                           #'string-lessp))
+        (let ((base (file-name-nondirectory entry)))
+          (when (string-prefix-p prefix base)
+            (let* ((suffix (substring base (length prefix)))
+                   (no-slash (directory-file-name entry)))
+              (cond
+               ((equal suffix "sprite") nil) ; legacy marker dir handled separately
+               ((file-symlink-p no-slash)
+                (push no-slash symlinks))
+               ((sprite-state--flat-suffix-match suffix allowlist)
+                (push no-slash paths))
+               (t
+                (push no-slash unknown))))))))
+    (list :paths (nreverse paths)
+          :unknown (nreverse unknown)
+          :symlinks (nreverse symlinks))))
+
+(defun sprite-state--audit-protected-names ()
+  "Return list of protected instance names for metadata auditing."
+  (if (fboundp 'sprite-protected-names)
+      (sprite-protected-names)
+    (let* ((own (sprite-instance-name))
+           (parts (sprite--parse-full-name own)))
+      (delq nil (list own (car parts))))))
+
+(defun sprite-state--audit-lifecycle-for (full-name root-lc)
+  "Determine lifecycle symbol for FULL-NAME given optional ROOT-LC."
+  (or (when (and (fboundp 'sprite--registry-get)
+                 (fboundp 'sprite-lifecycle))
+        (when-let* ((s (sprite--registry-get full-name)))
+          (sprite-lifecycle s)))
+      root-lc))
+
+(defun sprite-state--audit-protection-reason (full-name lc protected-names live-p)
+  "Return protection reason string if FULL-NAME must not be deleted, else nil."
+  (cond
+   ((member full-name protected-names) "protected instance or parent")
+   (live-p "instance is running")
+   ((eq lc 'bespoke) "bespoke lifecycle")
+   (t nil)))
+
+(defun sprite-state--parse-flat-entry-name (base host-prefix allowlist)
+  "Parse flat state entry BASE under HOST-PREFIX into (FULL SUFFIX KNOWN-P).
+Returns nil when BASE does not start with HOST-PREFIX followed by a valid
+sprite full name."
+  (when (string-prefix-p host-prefix base)
+    (let ((rest (substring base (length host-prefix))))
+      (when (string-match "\\`\\([^.-][^.]*\\.[0-9]+\\.[^/]+?\\)-\\(.+\\)\\'" rest)
+        (let ((cand (match-string 1 rest))
+              (suffix (match-string 2 rest)))
+          ;; Handle hyphenated unique-names by matching the longest allowlisted suffix.
+          (if (sprite-state--flat-suffix-match suffix allowlist)
+              (list cand suffix t)
+            (let ((pos 0) found)
+              (while (and (not found) (string-match "-" rest pos))
+                (let ((p-cand (substring rest 0 (match-beginning 0)))
+                      (p-suf (substring rest (match-end 0))))
+                  (when (and (sprite--full-name-p p-cand)
+                             (sprite-state--flat-suffix-match p-suf allowlist))
+                    (setq found (list p-cand p-suf t))))
+                (setq pos (match-end 0)))
+              (or found
+                  (when (sprite--full-name-p cand)
+                    (list cand suffix nil))))))))))
+
+(defun sprite-state--audit-collect-items (&optional directory server-dir)
+  "Collect raw metadata audit items under DIRECTORY without probing IPC.
+Returns a plist `(:items LIST :server-candidates LIST :protected LIST)'."
+  (let* ((root (file-name-as-directory
+                (expand-file-name (or directory user-emacs-directory))))
+         (user-emacs-directory root)
+         (state-dir (file-name-as-directory (expand-file-name "state" root)))
+         (host (car (sprite-conf-host-and-instance)))
+         (host-prefix (concat host "-"))
+         (allowlist (sprite-state--flat-suffix-allowlist))
+         (protected (sprite-state--audit-protected-names))
+         (flat-groups (make-hash-table :test #'equal))
+         items server-candidates)
+    ;; 1. Worker directory roots across all presets.
+    (dolist (wr (sprite--discover-worker-roots host))
+      (let* ((full (plist-get wr :name))
+             (wroot (directory-file-name (plist-get wr :root-dir)))
+             (lc (sprite-state--audit-lifecycle-for full (plist-get wr :lifecycle))))
+        (push (list :id (format "worker-root:%s:%s" (plist-get wr :style) full)
+                    :kind 'worker-root
+                    :name full
+                    :paths (list wroot)
+                    :unknown nil
+                    :symlinks nil
+                    :style (plist-get wr :style)
+                    :lifecycle lc
+                    :decommissioned (plist-get wr :decommissioned))
+              items)))
+    ;; 2. Flat consumer files & legacy *-sprite marker dirs in state/.
+    (when (and (file-directory-p state-dir)
+               (not (file-symlink-p (directory-file-name state-dir))))
+      (dolist (entry (sort (directory-files state-dir t directory-files-no-dot-files-regexp)
+                           #'string-lessp))
+        (let ((base (file-name-nondirectory entry))
+              (no-slash (directory-file-name entry)))
+          (cond
+           ;; Legacy <host>-<parent>-sprite/ marker container.
+           ((and (file-directory-p no-slash)
+                 (not (file-symlink-p no-slash))
+                 (string-prefix-p host-prefix base)
+                 (string-match-p "-sprite\\(?:-.*\\)?\\'" base)
+                 (not (string-match-p "-sprites\\(?:-pool\\|-ephemeral\\)?\\'" base)))
+            (dolist (child (sort (directory-files no-slash t directory-files-no-dot-files-regexp)
+                                 #'string-lessp))
+              (let ((cbase (file-name-nondirectory child))
+                    (cno-slash (directory-file-name child)))
+                (when (sprite--full-name-p cbase)
+                  (if (file-symlink-p cno-slash)
+                      (push (list :id (format "legacy-marker:%s" cbase)
+                                  :kind 'legacy-marker-dir
+                                  :name cbase
+                                  :paths nil
+                                  :unknown nil
+                                  :symlinks (list cno-slash)
+                                  :lifecycle (sprite-state--audit-lifecycle-for cbase nil))
+                            items)
+                    (push (list :id (format "legacy-marker:%s" cbase)
+                                :kind 'legacy-marker-dir
+                                :name cbase
+                                :paths (list cno-slash)
+                                :unknown nil
+                                :symlinks nil
+                                :lifecycle (sprite-state--audit-lifecycle-for cbase nil))
+                          items))))))
+           ;; Flat <host>-<full-name>-<suffix> files/dirs.
+           (t
+            (when-let* ((parsed (sprite-state--parse-flat-entry-name
+                                 base host-prefix allowlist)))
+              (let* ((full (nth 0 parsed))
+                     (suffix (nth 1 parsed))
+                     (known-p (nth 2 parsed))
+                     (grp (or (gethash full flat-groups)
+                              (list :paths nil :unknown nil :symlinks nil))))
+                (unless (equal suffix "sprite")
+                  (cond
+                   ((file-symlink-p no-slash)
+                    (plist-put grp :symlinks (cons no-slash (plist-get grp :symlinks))))
+                   (known-p
+                    (plist-put grp :paths (cons no-slash (plist-get grp :paths))))
+                   (t
+                    (plist-put grp :unknown (cons no-slash (plist-get grp :unknown)))))
+                  (puthash full grp flat-groups)))))))))
+    (maphash
+     (lambda (full grp)
+       (when (or (plist-get grp :paths)
+                 (plist-get grp :unknown)
+                 (plist-get grp :symlinks))
+         (push (list :id (format "flat-group:%s" full)
+                     :kind 'flat-group
+                     :name full
+                     :paths (sort (plist-get grp :paths) #'string-lessp)
+                     :unknown (sort (plist-get grp :unknown) #'string-lessp)
+                     :symlinks (sort (plist-get grp :symlinks) #'string-lessp)
+                     :lifecycle (sprite-state--audit-lifecycle-for full nil))
+               items)))
+     flat-groups)
+    ;; 3. Stale lock files.
+    (dolist (lock (sprite-state-cleanup-candidates root))
+      (push (list :id (format "stale-lock:%s" (file-name-nondirectory lock))
+                  :kind 'stale-lock
+                  :name nil
+                  :paths (list lock)
+                  :unknown nil
+                  :symlinks nil
+                  :lifecycle nil)
+            items))
+    ;; 4. Server auth file candidates.
+    (let ((sdir (or server-dir (bound-and-true-p server-auth-dir))))
+      (when (and sdir (file-directory-p sdir)
+                 (not (file-symlink-p (directory-file-name sdir))))
+        (dolist (f (sort (directory-files sdir t directory-files-no-dot-files-regexp)
+                         #'string-lessp))
+          (when (and (file-regular-p f) (not (file-symlink-p f)))
+            (push f server-candidates)))))
+    (list :items (nreverse items)
+          :server-candidates (nreverse server-candidates)
+          :protected protected)))
+
+(defun sprite-state--audit-finalize-item (item protected live-p)
+  "Annotate audit ITEM with `:protected' and `:reason' flags."
+  (let* ((name (plist-get item :name))
+         (lc (plist-get item :lifecycle))
+         (prot-reason (when name
+                        (sprite-state--audit-protection-reason
+                         name lc protected live-p)))
+         (copy (copy-sequence item)))
+    (plist-put copy :protected (not (null prot-reason)))
+    (when prot-reason
+      (plist-put copy :reason prot-reason))
+    copy))
+
+;;;###autoload
+(cl-defun sprite-metadata-audit (&optional directory &key server-dir)
+  "Audit existing flat and directory sprite metadata beneath DIRECTORY.
+Groups flat consumer files matching exact allowlisted suffixes, worker
+directory roots across all styles, legacy `*-sprite' marker dirs, stale
+lock files, and refused server files under SERVER-DIR.  Live, self,
+parent, and `bespoke' entries are marked `:protected t'.  Does not
+delete files or follow symlinks."
+  (when (file-remote-p (or directory user-emacs-directory))
+    (user-error "Metadata audit requires a local directory"))
+  (let* ((raw (sprite-state--audit-collect-items directory server-dir))
+         (protected (plist-get raw :protected))
+         (items (plist-get raw :items))
+         (server-cands (plist-get raw :server-candidates))
+         (live-cache (make-hash-table :test #'equal))
+         result)
+    (dolist (item items)
+      (let* ((name (plist-get item :name))
+             (live-p (when (and name (not (member name protected))
+                                (fboundp 'sprite--running-p))
+                       (if (eq (gethash name live-cache 'missing) 'missing)
+                           (puthash name (sprite--running-p name) live-cache)
+                         (gethash name live-cache)))))
+        (push (sprite-state--audit-finalize-item item protected live-p) result)))
+    (dolist (f server-cands)
+      (let* ((base (file-name-nondirectory f))
+             (prot (member base protected))
+             (refused (and (not prot)
+                           (fboundp 'sprite--server-file-refused-p)
+                           (sprite--server-file-refused-p f))))
+        (when (or refused (and prot (fboundp 'sprite--server-file-refused-p)))
+          (when refused
+            (push (list :id (format "server-file:%s" base)
+                        :kind 'server-file
+                        :name (and (sprite--full-name-p base) base)
+                        :paths (list f)
+                        :unknown nil
+                        :symlinks nil
+                        :lifecycle nil
+                        :protected nil
+                        :reason "refused TCP server file")
+                  result)))))
+    (nreverse result)))
+
+;;;###autoload
+(cl-defun sprite-metadata-audit-async (callback &optional directory &key server-dir)
+  "Asynchronously audit sprite metadata beneath DIRECTORY.
+Non-blocking counterpart to `sprite-metadata-audit'.  Invokes CALLBACK
+once with the list of classified audit item plists."
+  (when (file-remote-p (or directory user-emacs-directory))
+    (user-error "Metadata audit requires a local directory"))
+  (let* ((raw (sprite-state--audit-collect-items directory server-dir))
+         (protected (plist-get raw :protected))
+         (items (plist-get raw :items))
+         (server-cands (plist-get raw :server-candidates))
+         (names (seq-uniq (delq nil (seq-map (lambda (it)
+                                              (let ((n (plist-get it :name)))
+                                                (unless (member n protected) n)))
+                                            items))))
+         (live-map (make-hash-table :test #'equal))
+         (pending 2)
+         (server-items nil)
+         (finish-one
+          (lambda ()
+            (cl-decf pending)
+            (when (zerop pending)
+              (let ((finalized
+                     (seq-map (lambda (it)
+                                (let ((n (plist-get it :name)))
+                                  (sprite-state--audit-finalize-item
+                                   it protected (and n (gethash n live-map)))))
+                              items)))
+                (funcall callback (append finalized server-items)))))))
+    (if (and names (fboundp 'sprite--fan-out-async)
+             (fboundp 'sprite--running-p-async))
+        (sprite--fan-out-async
+         names
+         (lambda (name cb)
+           (sprite--running-p-async
+            name (lambda (alive)
+                   (puthash name alive live-map)
+                   (funcall cb alive))))
+         (lambda (_) (funcall finish-one)))
+      (funcall finish-one))
+    (if (and server-cands (fboundp 'sprite--fan-out-async)
+             (fboundp 'sprite--server-file-refused-p-async))
+        (sprite--fan-out-async
+         server-cands
+         (lambda (f cb)
+           (let ((base (file-name-nondirectory f)))
+             (if (member base protected)
+                 (funcall cb nil)
+               (sprite--server-file-refused-p-async
+                f (lambda (refused)
+                    (funcall cb (when refused
+                                  (list :id (format "server-file:%s" base)
+                                        :kind 'server-file
+                                        :name (and (sprite--full-name-p base) base)
+                                        :paths (list f)
+                                        :unknown nil
+                                        :symlinks nil
+                                        :lifecycle nil
+                                        :protected nil
+                                        :reason "refused TCP server file"))))))))
+         (lambda (res)
+           (setq server-items (delq nil res))
+           (funcall finish-one)))
+      (funcall finish-one))))
+
 ;;;###autoload
 (defun sprite-state-start-desktop ()
   "Start desktop persistence after the state mode is enabled.
 This may be called later in startup after setting
-`sprite-state-desktop-enabled'; repeated calls do not add timers."
+`sprite-state-desktop-enabled'; repeated calls do not add timers.
+Skipped inside `ephemeral' sprite children."
   (when (and sprite-state-global-mode sprite-state-desktop-enabled
              (not sprite-state--desktop-timer)
-             (not (equal (sprite-instance-name) "solo")))
+             (not (equal (sprite-instance-name) "solo"))
+             (not (eq (sprite--effective-lifecycle) 'ephemeral)))
     (require 'desktop)
     (sprite-state--apply-settings
      (list (cons 'desktop-modes-not-to-save
@@ -772,28 +1174,34 @@ independent of `sprite-mode'."
       (when failure (signal (car failure) (cdr failure)))))
    ((not sprite-state--active)
     (condition-case err
-        (progn
+        (let ((ephemeral-p (eq (sprite--effective-lifecycle) 'ephemeral)))
           (sprite-state-configure)
-          (sprite-state--apply-settings)
+          (sprite-state--apply-settings
+           (if ephemeral-p
+               (append '((projectile-track-known-projects-automatically . nil)
+                         (projectile-enable-caching . nil))
+                       sprite-state-settings)
+             sprite-state-settings))
           (sprite-state-modes-initialize)
           (sprite-state--add-hooks)
           (sprite-state-enable-commands)
-          (sprite-state--start-mode 'savehist 'savehist-mode)
-          (when (and sprite-state-recentf-enabled
-                     (not (bound-and-true-p recentf-mode)))
-            (if sprite-state-recentf-deferred
-                (progn
-                  (add-hook 'find-file-hook #'sprite-state--start-recentf-deferred -90)
-                  (advice-add 'recentf-open :before #'sprite-state--start-recentf-deferred)
-                  (advice-add 'recentf-open-files :before #'sprite-state--start-recentf-deferred)
-                  (unless noninteractive
-                    (setq sprite-state--recentf-timer
-                          (run-with-idle-timer 2 nil #'sprite-state--start-recentf-deferred))))
-              (let ((inhibit-message t)
-                    (message-log-max nil))
-                (sprite-state--start-mode 'recentf 'recentf-mode))))
-          (unless sprite-state-desktop-deferred
-            (sprite-state-start-desktop))
+          (unless ephemeral-p
+            (sprite-state--start-mode 'savehist 'savehist-mode)
+            (when (and sprite-state-recentf-enabled
+                       (not (bound-and-true-p recentf-mode)))
+              (if sprite-state-recentf-deferred
+                  (progn
+                    (add-hook 'find-file-hook #'sprite-state--start-recentf-deferred -90)
+                    (advice-add 'recentf-open :before #'sprite-state--start-recentf-deferred)
+                    (advice-add 'recentf-open-files :before #'sprite-state--start-recentf-deferred)
+                    (unless noninteractive
+                      (setq sprite-state--recentf-timer
+                            (run-with-idle-timer 2 nil #'sprite-state--start-recentf-deferred))))
+                (let ((inhibit-message t)
+                      (message-log-max nil))
+                  (sprite-state--start-mode 'recentf 'recentf-mode))))
+            (unless sprite-state-desktop-deferred
+              (sprite-state-start-desktop)))
           (setq sprite-state--active t))
       (error (sprite-state--cancel-recentf-deferral)
              (sprite-state--stop-owned-modes)

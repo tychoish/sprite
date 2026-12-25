@@ -176,22 +176,32 @@
           :exhausted (nreverse exhausted)
           :stopped (nreverse stopped))))
 
-(defun sprite-pool--allocate-fresh-worker (active-count)
+(defun sprite-pool--allocate-fresh-worker (_active-count)
   "Pre-register a fresh pool-tagged worker entry without blocking."
   (let* ((parent (sprite-instance-name))
-         (idx (sprite--next-idx parent))
-         (wname (sprite--next-worker-name parent idx active-count))
+         (wname "worker")
+         (idx (sprite--next-idx parent wname))
          (full (sprite--format-full-name parent idx wname))
          (s (sprite--make :name full
                           :idx idx
                           :parent parent
                           :unique-name wname
-                          :state-dir (sprite-state-directory :full-name full)
-                          :root-dir (when (eq (sprite--effective-state-layout) 'directory)
-                                      (sprite-instance-root full))
+                          :state-dir (sprite-state-directory :full-name full :lifecycle 'pool)
+                          :root-dir (sprite-instance-root full 'pool)
+                          :lifecycle 'pool
                           :tags '(pool))))
     (sprite--registry-put s)
     s))
+
+(defun sprite-pool--reap-dead-ephemeral ()
+  "Reap dead direct `ephemeral' children during pool reconciliation."
+  (let ((self (sprite-instance-name)))
+    (dolist (s (sprite--registry-all))
+      (when (and (equal (sprite-parent s) self)
+                 (sprite--full-name-p (sprite-name s))
+                 (sprite-ephemeral-p s)
+                 (not (sprite--starting-p (sprite-name s))))
+        (sprite--reap-ephemeral-if-dead (sprite-name s))))))
 
 ;;;###autoload
 (defun sprite-pool-reconcile ()
@@ -209,6 +219,7 @@ Returns a status plist summarizing worker counts and any spawn initiated."
         (list :status 'reentrant-skipped)
       (let ((sprite-pool--reconciling t))
         (sprite--discover-and-sync-registry)
+        (sprite-pool--reap-dead-ephemeral)
         (let ((children (sprite-pool--direct-pool-children)))
           (sprite-pool--probe-bounded children)
           (let* ((now (float-time))
