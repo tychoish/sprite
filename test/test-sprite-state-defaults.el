@@ -293,6 +293,11 @@
       (put 'test-sprite-cmd-1 'disabled nil)
       (put 'test-sprite-cmd-2 'disabled nil))))
 
+(ert-deftest sprite-state-agent-shell-sessions-mapping ()
+  "Saved agent-shell sessions use the instance state directory."
+  (should (equal (alist-get 'agent-shell--saved-sessions-file sprite-state-mappings)
+                 "agent-shell/sessions.eld")))
+
 (ert-deftest sprite-state-default-mappings-populated ()
   "Verify `sprite-state-mappings' ships with default state variable mappings."
   (should (equal (alist-get 'custom-file sprite-state-mappings) "custom.el"))

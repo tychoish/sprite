@@ -78,7 +78,8 @@ error if DIRECTORY does not exist."
   :group 'convenience)
 
 (defcustom sprite-state-mappings
-  '((agent-shell-queue-safe-save-directory . "agent-shell/backups/")
+  '((agent-shell--saved-sessions-file . "agent-shell/sessions.eld")
+    (agent-shell-queue-safe-save-directory . "agent-shell/backups/")
     (agent-shell-queue-state-directory . "agent-shell/")
     (auto-save-list-file-prefix . "auto-save-list/")
     (bookmark-default-file . "bookmarks.el")
