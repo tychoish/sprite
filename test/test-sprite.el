@@ -300,6 +300,16 @@
                                         :parent "work" :unique-name "foo"))
     (should (equal "work.0.foo" (sprite--resolve-name "foo")))))
 
+(ert-deftest sprite/resolve-name-prefers-live-unique-name ()
+  (sprite-test/with-registry
+    (sprite--registry-put (sprite--make :name "work.69.foo" :idx 69
+                                        :parent "work" :unique-name "foo"))
+    (sprite--registry-put (sprite--make :name "work.70.foo" :idx 70
+                                        :parent "work" :unique-name "foo"))
+    (cl-letf (((symbol-function 'sprite--running-p)
+               (lambda (full-name) (equal full-name "work.70.foo"))))
+      (should (equal "work.70.foo" (sprite--resolve-name "foo"))))))
+
 (ert-deftest sprite/resolve-name-error-on-unknown ()
   (sprite-test/with-registry
     (should-error (sprite--resolve-name "unknown") :type 'user-error)))

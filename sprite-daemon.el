@@ -847,15 +847,25 @@ Updates last-contact when a non-nil result is received."
 (defun sprite--resolve-name (name)
   "Resolve NAME to a full sprite name.
 NAME may be a full name (returned as-is) or a unique-name matched in the
-registry.  Signals `user-error' if NAME cannot be resolved."
+registry.  When multiple entries share a unique-name, prefer a live
+sprite before falling back to the first match.  Signals `user-error' if
+NAME cannot be resolved."
   (cond
    ((sprite--registry-get name) name)
    (t
-    (if-let* ((found (seq-find (lambda (s)
+    (let ((matches (seq-filter (lambda (s)
                                  (equal name (sprite-unique-name s)))
                                (sprite--registry-all))))
-      (sprite-name found)
-      (user-error "No sprite found with name: %s" name)))))
+      (cond
+       ((null matches)
+        (user-error "No sprite found with name: %s" name))
+       ((null (cdr matches))
+        (sprite-name (car matches)))
+       (t
+        (let ((live (seq-find (lambda (s)
+                                (sprite--running-p (sprite-name s)))
+                              matches)))
+          (sprite-name (or live (car matches))))))))))
 
 (defun sprite--worker-root-for (full-name &optional s)
   "Resolve and validate worker root directory for FULL-NAME and struct S."
