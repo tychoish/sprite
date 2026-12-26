@@ -2159,5 +2159,56 @@ and `sprite-communication-fallback' is non-nil."
           (should (string-match-p "spawn failed" (cadr fail-res)))
           (should-not (sprite--starting-p "work.0.bad")))))))
 
+(ert-deftest sprite/create-async-persists-lifecycle ()
+  "Test `sprite-create-async' sets lifecycle slot and persists LIFECYCLE file."
+  (sprite-test/with-temp-state-dir
+    (sprite-test/with-registry
+      (let ((sprite-instance-id "work")
+            (results nil)
+            (written nil))
+        (cl-letf (((symbol-function 'sprite--spawn)
+                   (lambda (full)
+                     (let* ((existing (sprite--registry-get full))
+                            (s (sprite--make :name full :idx 0 :parent "work"
+                                             :unique-name (and existing (sprite-unique-name existing))
+                                             :root-dir (and existing (sprite-root-dir existing))
+                                             :state-dir (sprite--ensure-state-dir full)
+                                             :pid 99)))
+                       (sprite--registry-put s)
+                       s)))
+                  ((symbol-function 'sprite--write-lifecycle-file)
+                   (let ((orig (symbol-function 'sprite--write-lifecycle-file)))
+                     (lambda (full-name lifecycle &optional state-dir)
+                       (push (list full-name lifecycle state-dir) written)
+                       (funcall orig full-name lifecycle state-dir)))))
+          ;; Default (no :lifecycle): slot is nil and no LIFECYCLE file exists.
+          (sprite-create-async
+           "lc-default"
+           (lambda (res) (push res results))
+           :timeout 5
+           :wait-ready (lambda (_full _t cb) (funcall cb t) #'ignore))
+          (let ((default-s (cadr (car results))))
+            (should (eq :ok (car (car results))))
+            (should (null (sprite-lifecycle default-s)))
+            (should (equal (list (sprite-name default-s) nil (sprite-state-dir default-s))
+                           (car written)))
+            (should-not (sprite--read-lifecycle-file
+                         (sprite-name default-s) (sprite-state-dir default-s))))
+          ;; Explicit 'ephemeral: slot is set and LIFECYCLE file is written.
+          (sprite-create-async
+           "lc-ephem"
+           (lambda (res) (push res results))
+           :timeout 5
+           :lifecycle 'ephemeral
+           :wait-ready (lambda (_full _t cb) (funcall cb t) #'ignore))
+          (let ((ephem-s (cadr (car results))))
+            (should (eq :ok (car (car results))))
+            (should (eq 'ephemeral (sprite-lifecycle ephem-s)))
+            (should (equal (list (sprite-name ephem-s) 'ephemeral (sprite-state-dir ephem-s))
+                           (car written)))
+            (should (eq 'ephemeral
+                        (sprite--read-lifecycle-file
+                         (sprite-name ephem-s) (sprite-state-dir ephem-s))))))))))
+
 (provide 'test-sprite)
 ;;; test-sprite.el ends here

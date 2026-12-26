@@ -1,4 +1,4 @@
-#+TITLE: Offloading Blocking Work, Compile Buffers, and Sprite Caching
+#+TITLE: Offloading Blocking Work, Compile Buffers, Batch Workers, and Sprite Caching
 #+OPTIONS: toc:2 num:nil
 
 * Overview
@@ -22,8 +22,9 @@ main thread:
 
 | Tool | Use Case | Delivery Mechanism |
 | --- | --- | --- |
-| ~sprite-offload~ / ~with-sprite-offload~ | Async function/form offload | ~:on-done~ / ~:on-error~ callbacks in main Emacs |
+| ~sprite-offload~ / ~with-sprite-offload~ | Async function/form offload to a daemon | ~:on-done~ / ~:on-error~ callbacks in main Emacs |
 | ~sprite-compile~ / ~with-sprite-compile~ | Interactive long-running tasks | Live ~compilation-mode~ buffer + ~:on-done~ value |
+| ~sprite-worker-run-async~ | Isolated fresh ~emacs -Q --batch~ child | Single callback with structured outcome plist |
 | ~sprite-cache-fetch~ / ~sprite-cache-*~ | Repeated expensive queries | Warm worker-sprite cache + stale-while-revalidate |
 
 For parallel fan-out across multiple items using multiple workers,
@@ -53,6 +54,11 @@ continue using ~sprite-fleet-map~ and ~sprite-fleet-each~ from
 4. *Multi-item parallel fan-out (~sprite-fleet-map~ / ~sprite-fleet-each~)*:
    Use when mapping an independent operation over N items across N
    workers.
+5. *Fresh-process batch isolation (~sprite-worker-run-async~)*:
+   Use when work must run in a clean, hermetic ~emacs -Q --batch~ child
+   process without loading =sprite= or =sprite-worker= inside the child
+   (for example, package load checks, byte-compilation, ERT runs, or
+   isolated file/note processing).
 
 * Ergonomic Offload
 :PROPERTIES:
@@ -183,6 +189,89 @@ Behaviour by cache state:
 
 Use ~sprite-cache-put~ to seed values directly and
 ~sprite-cache-invalidate~ (with a key or ~:all~) to drop stale entries.
+
+* Isolated Fresh-Process Batch Workers (=sprite-worker.el=)
+:PROPERTIES:
+:CUSTOM_ID: sprite-worker
+:END:
+
+=sprite-worker.el= executes Emacs Lisp forms in fresh ~emacs -Q --batch~
+child processes without loading =sprite= or =sprite-worker= inside the
+child.  It has *zero third-party dependencies* (Emacs 29.1+ built-ins
+=cl-lib=, =map=, =seq=, =subr-x= only), so it can be loaded standalone with
+~-L /path/to/sprite~.
+
+** Entry Points
+:PROPERTIES:
+:CUSTOM_ID: sprite-worker-entry-points
+:END:
+
+- ~sprite-worker-run-async~ =(FORM CALLBACK &key NAME DIRECTORY LOAD-PATH REPLACE-LOAD-PATH REQUIRE BINDINGS INPUT TIMEOUT MAX-OUTPUT-BYTES CATCH-ERRORS INHIBIT-LOCAL-VARIABLES ON-CANCEL)=:
+  Validates inputs, spawns an isolated ~emacs -Q --batch~ process, and
+  invokes ~CALLBACK~ once with an outcome plist after all timers,
+  processes, buffers, and temp files are cleaned up.  Returns a
+  ~sprite-worker-job~ handle.
+- ~sprite-worker-cancel~ =(JOB)=:
+  Idempotently cancels a running ~sprite-worker-job~, cleaning up all
+  owned resources and invoking ~:on-cancel~ once without calling the main
+  callback.  Returns ~t~ if cancelled or ~nil~ if already settled.
+- ~sprite-worker-job-live-p~ =(JOB)=:
+  Returns non-nil when ~JOB~ is in the ~running~ state with a live child
+  process.
+- ~sprite-worker-write-sexp-file~ =(FILE VALUE)=:
+  Validates that ~VALUE~ contains no unserializable objects (buffers,
+  processes, markers, frames, windows, overlays, or non-symbol
+  callables) and writes it as a single UTF-8 sexp to ~FILE~.
+- ~sprite-worker-read-sexp-file~ =(FILE)=:
+  Reads and returns a single UTF-8 sexp from ~FILE~, signaling an error if
+  the file is missing or empty.
+
+** Options and Outcome Plist
+:PROPERTIES:
+:CUSTOM_ID: sprite-worker-options-and-outcome
+:END:
+
+Key ~sprite-worker-run-async~ options:
+- ~:load-path~ / ~:replace-load-path~: Prepend directories to the child's
+  ~load-path~, or when ~:replace-load-path~ is non-nil, replace ~load-path~
+  completely with ~:load-path~.
+- ~:bindings~: Alist of ~(SYMBOL . VALUE)~ dynamically set in the child
+  before ~:require~ and ~FORM~.
+- ~:input~: Serializable value written to a temp file and bound to
+  ~input~ inside ~FORM~.
+- ~:catch-errors~: When non-nil (the default), wraps ~FORM~ in
+  ~condition-case~ so child Lisp errors are returned as structured
+  ~:status 'error~ / ~:kind 'child-error~ outcomes.  Pass ~nil~ to let
+  unhandled errors exit non-zero as ~:kind 'process-exit~.
+- ~:on-cancel~: Zero-argument callback invoked once if
+  ~sprite-worker-cancel~ cancels the job before completion.
+- ~:timeout~ / ~:max-output-bytes~ / ~:inhibit-local-variables~: Enforce
+  wall-clock timeout, per-stream stdout/stderr byte caps, and
+  file/directory local-variable suppression.
+
+~CALLBACK~ receives a plist:
+- Success: ~(:status ok :value VAL :exit-code 0 :stdout STR :stderr STR)~
+- Error / Timeout: ~(:status error|timeout :kind KIND :error MSG :exit-code CODE-OR-NIL :stdout STR :stderr STR)~
+  where ~:kind~ is one of ~child-error~, ~decode-error~, ~process-exit~,
+  ~spawn-error~, or ~timeout~.
+
+#+begin_src emacs-lisp
+(require 'sprite-worker)
+
+(sprite-worker-run-async
+ '(list :loaded (featurep 'my-pkg) :input input)
+ (lambda (outcome)
+   (if (eq (plist-get outcome :status) 'ok)
+       (message "Result: %S" (plist-get outcome :value))
+     (message "Worker failed (%s): %s"
+              (plist-get outcome :kind)
+              (plist-get outcome :error))))
+ :name "my-check"
+ :load-path (list "/path/to/my-pkg")
+ :require '(my-pkg)
+ :input '(:mode batch)
+ :timeout 30)
+#+end_src
 
 * Reference
 :PROPERTIES:

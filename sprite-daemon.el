@@ -2355,6 +2355,8 @@ readiness polling.  Calls CALLBACK once with (:ok SPRITE) or
                              (setf (sprite-running-status cur) 'failed))
                            (funcall finish (list :error msg))))))))
               (setf (sprite-spawned-by s) (buffer-name (current-buffer)))
+              (setf (sprite-lifecycle s) lc)
+              (sprite--write-lifecycle-file full-name lc (sprite-state-dir s))
               (when norm-tags
                 (setf (sprite-tags s) norm-tags)
                 (sprite--write-tags-file full-name norm-tags))

@@ -42,6 +42,43 @@ Filesystem state directories serve as the ground truth for instance discovery an
 - [[file:api.org::#sprite-max-count][~sprite-max-count~]]: Maximum number of subordinate daemons allowed.
 - [[file:api.org::#sprite-startup-timeout][~sprite-startup-timeout~]]: Seconds to wait for a spawned daemon to accept socket connections.
 
+* Async Lifecycle and Coordination Primitives (=sprite-daemon.el=)
+:PROPERTIES:
+:CUSTOM_ID: async-lifecycle-primitives
+:END:
+
+=sprite-daemon.el= exports non-blocking lifecycle and coordination primitives
+for callers (such as MCP servers and fleet controllers) that must not
+block the parent Emacs event loop:
+
+- ~sprite-create-async~ =(UNIQUE-NAME CALLBACK &key TIMEOUT TAGS LIFECYCLE WAIT-READY)=:
+  Spawn a daemon without blocking, polling readiness asynchronously and
+  invoking ~CALLBACK~ once with ~(:ok SPRITE)~ or ~(:error MESSAGE)~.
+  Returns a zero-argument cancel function.
+- ~sprite-stop-async~ =(FULL-NAME CALLBACK &key SEND-KILL)=:
+  Mark ~FULL-NAME~ suspended and send ~(kill-emacs)~ asynchronously,
+  auto-wiping owned state for ~ephemeral~ sprites once stopped.
+- ~sprite-restart-spawn~ =(FULL-NAME)=:
+  Spawn a fresh daemon for ~FULL-NAME~ without calling blocking
+  ~sprite-stop~ (rejects decommissioned sprites).
+- ~sprite-process-live-p~ =(FULL-NAME)=:
+  Return non-nil when ~FULL-NAME~'s log buffer owns a live process with a
+  matching PID (zero-I/O local check).
+- ~sprite-running-p-async~ =(FULL-NAME CALLBACK &optional TIMEOUT PROBE)=:
+  Check ~sprite-process-live-p~ first, falling back to a non-blocking
+  ~emacsclient~ ping (or custom ~PROBE~).
+- ~sprite-fan-out-async~ =(ITEMS FN DONE &key ON-ERROR)=:
+  Call ~(FN ITEM CB)~ concurrently across ~ITEMS~ and invoke ~DONE~ once
+  with results in input order.
+- ~sprite-direct-target~ =(FULL-NAME)=:
+  Return the ~sprite-direct~ target string for ~FULL-NAME~ (TCP server
+  file target when ~server-use-tcp~ is enabled, otherwise Unix socket
+  name).
+
+For clean-install environments, =sprite-daemon.el= requires Emacs 29.1+,
+=seq= (2.24+), =clix=, and =logx=; =sprite-worker.el= (isolated
+~emacs -Q --batch~ child execution) has zero third-party dependencies.
+
 * Examples
 :PROPERTIES:
 :CUSTOM_ID: examples
