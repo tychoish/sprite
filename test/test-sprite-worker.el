@@ -474,6 +474,9 @@ Returns (OUTCOME JOB SNAP)."
 
 (ert-deftest sprite-worker/callback-exception-propagates-once ()
   ;; Async exit path: error escapes out of sentinel to command-error-function.
+  ;; Bind `debug-on-error' nil because Emacs 29's ERT (prior to `handler-bind')
+  ;; runs tests with it non-nil, which bypasses sentinel error routing and
+  ;; signals straight out of `accept-process-output'.
   (let* ((count 0)
          (caught nil)
          (command-error-function (lambda (data _ctx _sig) (setq caught data)))
@@ -484,11 +487,13 @@ Returns (OUTCOME JOB SNAP)."
                  (error "consumer boom"))
                :name "sw-cb-err"))
          (snap (sprite-worker-test/snapshot-resources job)))
-    (sprite-worker-test/wait job)
+    (let ((debug-on-error nil))
+      (sprite-worker-test/wait job))
     (should caught)
     (should (equal caught '(error "consumer boom")))
     (sleep-for 0.05)
-    (accept-process-output nil 0.05)
+    (let ((debug-on-error nil))
+      (accept-process-output nil 0.05))
     (should (= 1 count))
     (sprite-worker-test/assert-cleaned job snap))
   ;; Spawn-error path: callback runs outside spawn condition-case.
